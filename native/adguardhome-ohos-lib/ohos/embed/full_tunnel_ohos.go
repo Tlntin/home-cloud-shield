@@ -20,10 +20,7 @@ import (
 	"time"
 )
 
-const (
-	tunnelMaxRules = 256
-	tunnelLogLimit = 256 * 1024
-)
+const tunnelMaxRules = 256
 
 var tunnel *appTunnel
 
@@ -37,8 +34,7 @@ type appTunnel struct {
 	dns       netip.AddrPort
 	blockIPv6 bool
 	rules     map[netip.AddrPort]struct{}
-	log       *os.File
-	logSize   int64
+	logPath   string
 	logMu     sync.Mutex
 }
 
@@ -93,21 +89,17 @@ func ShieldTunnelStart(rules, logPath *C.char, dnsPort, blockIPv6 C.int) *C.char
 	if err != nil {
 		return C.CString(err.Error())
 	}
-	logFile, err := os.OpenFile(C.GoString(logPath), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	path := C.GoString(logPath)
+	logFile, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		listener.Close()
 		return C.CString(err.Error())
 	}
-	logInfo, err := logFile.Stat()
-	if err != nil {
-		logFile.Close()
-		listener.Close()
-		return C.CString(err.Error())
-	}
+	logFile.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	tunnel = &appTunnel{
 		ctx: ctx, cancel: cancel, listener: listener, done: make(chan struct{}),
-		password: hex.EncodeToString(secret[:]), rules: policy, log: logFile, logSize: logInfo.Size(),
+		password: hex.EncodeToString(secret[:]), rules: policy, logPath: path,
 		dns:       netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(dnsPort)),
 		blockIPv6: blockIPv6 != 0,
 	}
@@ -124,19 +116,20 @@ func ShieldTunnelStop() {
 	tunnel.listener.Close()
 	<-tunnel.done
 	tunnel.clients.Wait()
-	tunnel.log.Close()
 	tunnel = nil
 }
 
 func (t *appTunnel) record(network, action string, dst netip.AddrPort) {
-	line := fmt.Sprintf("%s\t%s\t%s\t%s\n", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst)
 	t.logMu.Lock()
 	defer t.logMu.Unlock()
-	if t.logSize >= tunnelLogLimit && t.log.Truncate(0) == nil {
-		t.logSize = 0
+	// Retention rotates by rename. Reopen on each connection event so a live
+	// tunnel follows the new active file, including across a log clear.
+	f, err := os.OpenFile(t.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return
 	}
-	n, _ := t.log.WriteString(line)
-	t.logSize += int64(n)
+	defer f.Close()
+	fmt.Fprintf(f, "%s\t%s\t%s\t%s\n", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst)
 }
 
 func (t *appTunnel) dial(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {

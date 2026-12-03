@@ -480,7 +480,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     const days = this.logRetentionDays;
     const size = this.logMaxSizeMb;
     maintainLogFiles([this.queryLogFilePath, `${this.aghWorkDirPath}/data/querylog.json`], days, size).then(() =>
-      maintainLogFiles([this.debugLogFilePath], days, size, `${vpnDir}/${APP_TUNNEL_LOG_FILE}`)).finally(() => {
+      maintainLogFiles([this.debugLogFilePath, `${vpnDir}/${APP_TUNNEL_LOG_FILE}`], days, size)).finally(() => {
       this.logMaintenanceRunning = false;
     }).catch(() => {});
   }

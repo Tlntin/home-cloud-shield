@@ -15,7 +15,9 @@ import {
 import { LengthMetrics, SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { geoLocationManager } from '@kit.LocationKit';
 import { webview } from '@kit.ArkWeb';
-import { util } from '@kit.ArkTS';
+import { taskpool, util } from '@kit.ArkTS';
+import { formatTunnelLine, TunnelLogLabels } from '../data/DebugLogFiles';
+import { writeDebugHistory } from '../data/DebugLogExport';
 import { dnsLogDb, DnsLogRow, DnsLogSummary } from '../data/DnsLogDb';
 import { dnsStats } from '../data/DnsStats';
 import {
@@ -1111,6 +1113,7 @@ struct Index {
   @State recentRows: QueryLogEntry[] = [];
   @State querySummary: QuerySummary = defaultQuerySummary();
   @State debugLines: string[] = [];
+  private exportingDebugLogs: boolean = false;
   @State showDnsSheet: boolean = false;
   @State showDomainSheet: boolean = false;
   @State showDebugSheet: boolean = false;
@@ -4521,7 +4524,7 @@ struct Index {
     return normalized.length > 0 ? normalized : fallback;
   }
 
-  private async exportTextToDownloadDirectory(baseName: string, extension: string, content: string, customFileName?: string): Promise<string | undefined> {
+  private async pickDownloadDirectory(): Promise<string | undefined> {
     const pickerOptions = new picker.DocumentSaveOptions();
     pickerOptions.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
     const savePicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(this.getHostContext());
@@ -4529,7 +4532,14 @@ struct Index {
     if (!uris || uris.length === 0) {
       return undefined;
     }
-    const downloadPath: string = decodeURIComponent(new uri.URI(uris[0]).encodedPath);
+    return decodeURIComponent(new uri.URI(uris[0]).encodedPath);
+  }
+
+  private async exportTextToDownloadDirectory(baseName: string, extension: string, content: string, customFileName?: string): Promise<string | undefined> {
+    const downloadPath = await this.pickDownloadDirectory();
+    if (downloadPath === undefined) {
+      return undefined;
+    }
     const fileName: string = customFileName ?? `${baseName}_${this.exportFileTimestamp()}.${extension}`;
     const exportPath = `${downloadPath}/${fileName}`;
     if (!this.writeTextFile(exportPath, content)) {
@@ -4614,22 +4624,54 @@ struct Index {
   }
 
   private async exportDebugLogs(): Promise<void> {
-    const content = this.debugLogText();
-    if (content.trim().length === 0) {
-      this.debugSheetFeedbackText = this.t('noDebugLogsToExport');
+    if (this.exportingDebugLogs) {
       return;
     }
-    const fileName = await this.exportTextToDownloadDirectory('debug_log', 'txt', content);
-    if (fileName === undefined) {
-      this.debugSheetFeedbackText = this.exportCanceledMessage();
-      return;
-    }
-    this.debugSheetFeedbackText = this.exportSuccessMessage(fileName);
-    this.keepAliveStatusText = this.t('debugLogsExportedStatus', fileName);
+    const context = this.getHostContext();
+    const id = util.generateRandomUUID(true);
+    const snapshot = `${context.cacheDir}/debug_export_${id}.txt`;
+    this.exportingDebugLogs = true;
+    this.debugSheetFeedbackText = this.tri('Preparing log history…', '正在整理历史日志…', '正在整理歷史日誌…');
     try {
+      const count = await taskpool.execute(writeDebugHistory, this.debugLogFilePath,
+        this.appTunnelLogFilePath, logCutoff(this.logRetentionDays), this.tunnelLogLabels(),
+        snapshot, `debug_export_${id}.db`) as number;
+      if (count === 0) {
+        this.debugSheetFeedbackText = this.t('noDebugLogsToExport');
+        return;
+      }
+      const dir = await this.pickDownloadDirectory();
+      if (dir === undefined) {
+        this.debugSheetFeedbackText = this.exportCanceledMessage();
+        return;
+      }
+      const name = `debug_log_${this.exportFileTimestamp()}`;
+      const fileName = fileIo.accessSync(`${dir}/${name}.txt`) ? `${name}_${id}.txt` : `${name}.txt`;
+      const destination = `${dir}/${fileName}`;
+      try {
+        await fileIo.copyFile(snapshot, destination);
+      } catch (err) {
+        if (fileIo.accessSync(destination)) {
+          fileIo.unlinkSync(destination);
+        }
+        throw err as Error;
+      }
+      this.debugSheetFeedbackText = this.exportSuccessMessage(fileName);
+      this.keepAliveStatusText = this.t('debugLogsExportedStatus', fileName);
       this.promptAction?.showToast({ message: this.t('exportSuccessToast', fileName) });
-    } catch (_) {
+    } catch (err) {
+      this.debugSheetFeedbackText = this.t('exportDebugLogsFailed');
+      throw err as Error;
+    } finally {
+      this.exportingDebugLogs = false;
+      if (fileIo.accessSync(snapshot)) {
+        fileIo.unlinkSync(snapshot);
+      }
     }
+  }
+
+  private tunnelLogLabels(): TunnelLogLabels {
+    return { allowed: this.t('allowed'), blocked: this.t('blocked'), failed: this.tri('Failed', '失败', '失敗') };
   }
 
   private async exportRulesFile(): Promise<void> {
@@ -5576,7 +5618,7 @@ struct Index {
     const days = this.logRetentionDays;
     const size = this.logMaxSizeMb;
     maintainLogFiles([this.queryLogFilePath, this.aghQueryLogPath()], days, size).then(() =>
-      maintainLogFiles([this.debugLogFilePath], days, size, this.appTunnelLogFilePath)).finally(() => {
+      maintainLogFiles([this.debugLogFilePath, this.appTunnelLogFilePath], days, size)).finally(() => {
       this.logMaintenanceRunning = false;
     }).catch(() => {});
   }
@@ -6028,16 +6070,22 @@ struct Index {
     return this.logTailDecoder.decodeToString(new Uint8Array(buf, start, got - start));
   }
 
-  private refreshDebugLog(): void {
-    let remaining = DEBUG_LOG_TAIL_BYTES;
-    const files = archivedLogPaths(this.debugLogFilePath).concat([this.debugLogFilePath]);
-    const chunks: string[] = [];
+  private logPreviewTail(path: string): string {
+    const chunks = [this.readTextFileTail(path, DEBUG_LOG_TAIL_BYTES)];
+    let remaining = DEBUG_LOG_TAIL_BYTES - this.fileByteSize(path);
+    if (remaining <= 0) {
+      return chunks[0];
+    }
+    const files = archivedLogPaths(path);
     for (let i = files.length - 1; i >= 0 && remaining > 0; i--) {
       chunks.unshift(this.readTextFileTail(files[i], remaining));
       remaining -= this.fileByteSize(files[i]);
     }
-    const raw = chunks.join('\n');
-    const lines: string[] = raw.split('\n');
+    return chunks.join('\n');
+  }
+
+  private refreshDebugLog(): void {
+    const lines = this.logPreviewTail(this.debugLogFilePath).split('\n');
     const items: string[] = [];
     const cutoff = logCutoff(this.logRetentionDays);
     let index: number = lines.length - 1;
@@ -6048,17 +6096,16 @@ struct Index {
       }
       index -= 1;
     }
-    const connections = this.readTextFileTail(this.appTunnelLogFilePath, DEBUG_LOG_TAIL_BYTES).split('\n');
+    const connections = this.logPreviewTail(this.appTunnelLogFilePath).split('\n');
+    const labels = this.tunnelLogLabels();
     let connectionCount = 0;
     for (let i = connections.length - 1; i >= 0 && connectionCount < 50; i--) {
-      const fields = connections[i].trim().split('\t');
-      const timestamp = Date.parse(fields[0]);
-      if (fields.length !== 4 || fields[2] === 'dns' || !Number.isFinite(timestamp) || timestamp < cutoff) {
+      const line = formatTunnelLine(connections[i].trim(), labels);
+      const timestamp = Date.parse(line.split(' ', 1)[0]);
+      if (!Number.isFinite(timestamp) || timestamp < cutoff) {
         continue;
       }
-      const action = fields[2] === 'blocked' ? this.t('blocked') : fields[2] === 'failed' ?
-        this.tri('Failed', '失败', '失敗') : this.t('allowed');
-      items.push(`${fields[0]} [TUN] ${fields[1].toUpperCase()} ${action} ${fields[3]}`);
+      items.push(line);
       connectionCount += 1;
     }
     if (connectionCount > 0) {
@@ -9134,14 +9181,15 @@ struct Index {
             .fontSize(22)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.primaryTextColor())
-          Text(`${this.debugLines.length} ${this.t('lines')}`)
+          Text(this.tri(`Preview · ${this.debugLines.length} lines`, `预览 · ${this.debugLines.length} 行`,
+            `預覽 · ${this.debugLines.length} 行`))
             .fontSize(12)
             .fontColor(this.mutedTextColor())
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        this.SectionActionButton(this.t('copyLog'), this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => {
+        this.SectionActionButton(this.tri('Copy preview', '复制预览', '複製預覽'), this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => {
           this.copyDebugLogs().catch((err: BusinessError) => {
             this.errorText = this.errorMessage(err);
           });
@@ -11631,8 +11679,8 @@ struct Index {
           title: this.t('debugLog'),
           desc: this.debugLines.length === 0
             ? this.t('noDebugLogs')
-            : this.tri(`${this.debugLines.length} lines · tap to view`,
-                `${this.debugLines.length} 条 · 点击查看`, `${this.debugLines.length} 條 · 點擊查看`) })
+            : this.tri(`Preview · ${this.debugLines.length} lines`,
+                `预览 · ${this.debugLines.length} 行`, `預覽 · ${this.debugLines.length} 行`) })
         Text('›')
           .fontSize(20)
           .fontColor(this.secondaryTextColor())

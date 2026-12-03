@@ -162,8 +162,7 @@ async function trimArchive(file: LogFile, keepBytes: number): Promise<void> {
 
 // Writers of these logs reopen the path for each append. Rename keeps their
 // in-flight file descriptors valid and makes later writes open a fresh file.
-export async function maintainLogFiles(paths: string[], days: number, maxMb: number,
-  fixedPath: string = ''): Promise<void> {
+export async function maintainLogFiles(paths: string[], days: number, maxMb: number): Promise<void> {
   if (days <= 0 && maxMb <= 0) {
     return;
   }
@@ -188,18 +187,6 @@ export async function maintainLogFiles(paths: string[], days: number, maxMb: num
       }
     }
     archives = archives.concat(logArchives(path));
-  }
-  // The tunnel writer holds its active descriptor and already caps it at 256 KiB.
-  const fixed = fixedPath.length > 0 ? logFile(fixedPath) : undefined;
-  if (fixed !== undefined) {
-    if (fixed.modifiedAt < cutoff) {
-      try {
-        fileIo.truncateSync(fixed.path, 0);
-      } catch (_) {
-      }
-    } else {
-      activeBytes += fixed.size;
-    }
   }
   archives.sort((a: LogFile, b: LogFile) => a.modifiedAt - b.modifiedAt || a.path.localeCompare(b.path));
   let bytes = activeBytes + archives.reduce((sum: number, file: LogFile) => sum + file.size, 0);
