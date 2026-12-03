@@ -20,3 +20,4 @@ design
 /todo*.md
 build-profile.json5
 /*.json
+logs
