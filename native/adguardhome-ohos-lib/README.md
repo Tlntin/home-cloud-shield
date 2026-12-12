@@ -8,7 +8,9 @@
 
 ```text
 native/adguardhome-ohos-lib/
+├── ohos/embed/
 ├── scripts/
+├── tests/
 └── third_party/
     └── AdGuardHome/
 ```
@@ -18,6 +20,29 @@ native/adguardhome-ohos-lib/
 - `third_party/AdGuardHome/`：以 git submodule 方式接入的上游源码，当前固定为 `v0.107.64`。
 - `scripts/build_ohos_shared.sh`：构建 `.so` 并可复制到应用工程。
 - `scripts/update_third_party_adguardhome.sh`：切换上游版本。
+
+## 轻量模式规则接口
+
+轻量模式在同一个共享库内使用 AdGuard Home 的 DNS 过滤模块。每次加载生成一个独立的规则快照。C++ 持有快照，最后一个使用者退出后释放 Go 句柄。轻量模式不调用完整服务的启动接口。
+
+- `lite_filter.go` 仅初始化规则索引。两个模式都使用 `filtering.patch` 定义的内置放行、内置拦截、导入规则三个优先级。
+- `lite_rules.go` 处理快照、订阅缓存及匹配结果。`lite_reply.go` 复用完整模式的 DNS 应答构造和 `filterDNSResponse`。轻量内核缓存经过过滤的结果，热更新时清空缓存，旧快照的请求不能写入新缓存。别名查询仍走轻量代理的上游。
+- 应用生成的运行文件首行可包含 `! hcs:subs ` 和空格分隔的缓存文件名，目录固定为 `subs/`。不要将该行写入导出文件。
+- 更新本地库和头文件后再构建 HAP。旧版共享库缺少 `ShieldRulesOpen` 等接口。
+
+### Linux 对照测试
+
+使用单独的测试工作区，按同一份构建脚本生成 Linux 共享库。在仓库根目录执行下列命令。测试工作区的输出目录也叫 `openharmony-arm64`，不能把生成的 Linux 文件装进应用。
+
+```sh
+libdir=native/adguardhome-ohos-lib
+GOOS=linux GOARCH=amd64 CC=gcc CXX=g++ bash "$libdir/scripts/build_ohos_shared.sh"
+lib="$libdir/ohos/prebuilt/openharmony-arm64/libadguardhome_ohos.so"
+python3 "$libdir/tests/lite_rules.py" "$lib"
+python3 "$libdir/tests/dns_relay.py" "$lib"
+```
+
+在 `lite_rules.py` 的库路径后可追加本地规则文件，按每条 `||` 或 `@@||` 规则生成一组 A 和 AAAA 查询。测试只使用本地回环上游，比较响应码、答案数和关键数据。
 
 ## 获取源码
 
@@ -48,7 +73,7 @@ git submodule update --init --recursive
 wsl -d Ubuntu-20.04 -u tlntin -- bash native/adguardhome-ohos-lib/scripts/wsl_build.sh --with-tun
 ```
 
-`--with-tun` 会用 `OHOS_NDK` 构建固定版本的 [hev-socks5-tunnel 2.9.0](https://github.com/heiher/hev-socks5-tunnel/tree/99cd2d5d5dfc9b21038e977808e59a0b90b38fa0)，并将内核和许可证放入应用工程。其他 Linux 环境可给 `build_ohos_shared.sh --app-root` 加上相同参数。打包时检查 HAP 中的 `libs/arm64-v8a/libhevsocks5tun.so`。
+`--with-tun` 会用 `OHOS_NDK` 构建固定版本的 [hev-socks5-tunnel 2.9.3](https://github.com/heiher/hev-socks5-tunnel/tree/b9b9b7b9b0febe32bb5d8cdb9ffa414d94242b75)，并将内核和许可证放入应用工程。其他 Linux 环境可给 `build_ohos_shared.sh --app-root` 加上相同参数。打包时检查 HAP 中的 `libs/arm64-v8a/libhevsocks5tun.so`。
 
 ## 许可证说明
 

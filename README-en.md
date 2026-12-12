@@ -37,7 +37,8 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 - **Per-app routing** (VPN mode): Bypass (chosen apps skip filtering) / Only (filter just the chosen apps). Add apps by bundle name. Changes apply automatically.
 - **Works on Wi-Fi too**: Wi-Fi-provided resolvers and common public DNS are captured automatically, with re-adaptation on Wi-Fi ↔ cellular switches (fixed in v0.0.5).
 - **Rule management**: import / edit / toggle / export AdGuard-style DNS rules; plus **whole-config JSON import / export** (compatible with the `adguard.json` of the "AdGuard content blocker" app).
-- **Full-mode-only capabilities**: **local management of online subscriptions** (add a URL to download and validate the list in a local cache, then view, refresh, or check it), DNS rewrites, advanced DNS settings (blocking mode / upstream mode / cache / DNSSEC / rate limit), and the AdGuardHome dashboard.
+- **Both engines** support cached online subscriptions with preview, refresh and validation.
+- **Full mode** adds a separate DNS rewrite settings page, advanced DNS settings and the AdGuardHome dashboard.
 - **Logs and stats**: SQLite-backed persistent DNS query log; "allowed / blocked" counters accumulate across restarts; tapping a card jumps straight to the matching filtered list; plus domain rankings, debug logs, and a **persistent status-bar notification** (live Blocked / Allowed / Total counts, off by default to save battery).
 - **More**: custom upstream DNS (IP presets AliDNS / DNSPod / Baidu / AdGuard, plus DoH / DoT and other encrypted upstreams on the full engine), **automatic upstream that follows the system / router** (VPN mode), background keep-alive (audio / location / data transfer), an immersive blurred title bar, light/dark theme, and instant in-app switching between Simplified Chinese / English / Traditional Chinese.
 
@@ -89,8 +90,8 @@ The home page offers two independent switches: the **filtering engine** (dropdow
 
 ### Filtering engine
 
-- **Lightweight mode (default)**: an in-house DNS filtering implementation (`entry/src/main/cpp/vpnclient_bridge.cpp`), prioritizing low power usage and fast response for always-on mobile operation.
-- **Full mode (AdGuardHome)**: the ported AdGuardHome filtering core from `native/adguardhome-ohos-lib/` supports more rule types, online subscriptions, DNS rewrites, advanced settings, and the dashboard. It uses more resources.
+- **Lightweight mode (default)**: native DNS forwarding with the AdGuard rule matcher (`entry/src/main/cpp/vpnclient_bridge.cpp`), prioritizing low power usage and fast response for always-on mobile operation.
+- **Full mode (AdGuardHome)**: the ported AdGuardHome filtering core from `native/adguardhome-ohos-lib/` provides DNS rewrite settings, advanced settings, and the dashboard. It uses more resources.
 
 ### Network mode
 
@@ -109,28 +110,19 @@ The home page offers two independent switches: the **filtering engine** (dropdow
 
 ## Rule Compatibility
 
-The lightweight engine is **partially compatible with AdGuard-style DNS rules** — good for DNS domain filtering, but not full AdGuardHome syntax coverage. The full engine runs the AdGuardHome core directly, so its compatibility follows upstream.
+Open an imported file under custom rules to search and toggle individual lines. Save to apply changes. Disabled entries are preserved as `! hcs:disabled ` comments. Duplicate lines can be toggled independently.
 
-<details>
-<summary>Syntax supported / not supported by the lightweight engine</summary>
+Both engines use the same priority order, **Built-in Allow > Built-in Block > Imported Rules**. Imported `$important` rules cannot override built-in rules. The per-app DNS allowlist still pauses regular rules.
 
-Supported:
+Both engines use the same pinned AdGuard Home DNS filter. Lightweight mode keeps the native forwarder and cache without starting the full service or dashboard. The per-app DNS allowlist suspends subscriptions as well as normal rules.
 
-- `@@` allowlist rules
-- domain suffix rules such as `||example.com`
-- DNS-domain-related usage of prefix/start-match rules such as `|example.com` and `|https://...`
-- basic handling of the `^` separator / boundary semantics
-- simple wildcard matching with `*` and `*.`
-- `hosts`-style rules such as `0.0.0.0 example.com`, `127.0.0.1 example.com`, `:: example.com`, and `::1 example.com`
-- `$important`, `$badfilter`
-- `A` / `AAAA` restrictions via `$dnstype=`
-
-Not supported:
-
-- browser-side cosmetic or injection rules (`##`, `#@#`, `#$#`, etc.)
-- more advanced syntax combinations beyond the scope of the current DNS domain matcher
-
-</details>
+- Supported DNS syntax includes domains, subdomain wildcards, regular expressions, hosts entries, `@@`, `$important`, `$badfilter` and `$dnstype`. Enter advanced syntax such as `||example.org^$dnstype=MX|TXT` in the text editor.
+- Both engines check CNAME targets, A and AAAA addresses, and IP hints in HTTPS records from upstream DNS answers. Explicit exceptions and local rewrites skip the second check. HTTPS traffic remains encrypted. Open Recent DNS requests on the home screen to inspect or export matches.
+- Use `$dnsrewrite` directly in rule files, for example `||router.example^$dnsrewrite=192.0.2.53`. CNAME targets use the configured upstream. The separate DNS rewrite settings page still requires full mode.
+- `$client` matches the local DNS relay address. It cannot identify an app by bundle name. DNS queries do not carry resource types.
+- Both engines support `$image` in imported files for selected apps with the full VPN tunnel enabled and the DNS allowlist off. For plain HTTP/1 GET requests on TCP port 80, the tunnel checks `Sec-Fetch-Dest: image` or, when that header is absent, the response `Content-Type: image/*`. Other requests to the same domain stay eligible for forwarding.
+- This excludes DNS-only mode, HTTPS, QUIC and image rules in online subscriptions. Protocol upgrades, oversized headers and unsupported framing revert to transparent forwarding. Do not combine `$image` with `$dnstype`.
+- Both modes support adding and refreshing online subscriptions. Lightweight mode reads enabled local caches and can re-enable a validated list offline. Subscriptions share the imported tier and cannot elevate their rules to the custom tier.
 
 ## Current Limitations
 

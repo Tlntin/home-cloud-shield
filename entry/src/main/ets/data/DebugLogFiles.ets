@@ -12,11 +12,12 @@ export interface TunnelLogLabels {
 
 export function formatTunnelLine(line: string, labels: TunnelLogLabels): string {
   const fields = line.split('\t');
-  if (fields.length !== 4 || fields[2] === 'dns') {
+  if ((fields.length !== 4 && fields.length !== 5) || fields[2] === 'dns') {
     return '';
   }
   const action = fields[2] === 'blocked' ? labels.blocked : fields[2] === 'failed' ? labels.failed : labels.allowed;
-  return `${fields[0]} [TUN] ${fields[1].toUpperCase()} ${action} ${fields[3]}`;
+  const reason = fields.length === 5 ? ` (${fields[4]})` : '';
+  return `${fields[0]} [TUN] ${fields[1].toUpperCase()} ${action} ${fields[3]}${reason}`;
 }
 
 // Index in bounded batches. Runtime records may span several lines, and the

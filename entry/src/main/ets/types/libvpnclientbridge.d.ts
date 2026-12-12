@@ -54,7 +54,8 @@ declare module 'libvpnclientbridge.so' {
     requireUdp?: boolean
   ): string | undefined;
   export function startAppTunnel(
-    fd: number, ipv4: string, ipv6: string, dnsPort: number, blockIpv6: boolean, rules: string, logPath: string
+    fd: number, ipv4: string, ipv6: string, dnsPort: number, blockIpv6: boolean, rules: string, logPath: string,
+    imageRulesPath: string
   ): string | undefined;
   export function validateAppTunnelRules(rules: string): string | undefined;
   export function appTunnelAvailable(): boolean;

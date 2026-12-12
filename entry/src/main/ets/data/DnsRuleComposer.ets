@@ -24,28 +24,94 @@ export interface RuleLineItem {
   index: number;
   domain: string;
   comment: boolean;
+  disabled: boolean;
 }
 
 function isRuleComment(line: string): boolean {
   return line.startsWith('!') || line.startsWith('#');
 }
 
+// Keep disabled lines in the profile itself. Text export, sync and duplicate
+// rules retain their individual states. Other AdGuard readers see a comment.
+const DISABLED_PREFIX = '! hcs:disabled ';
+
+export function ruleLineText(line: string): string {
+  const text = line.trim();
+  if (text.startsWith(DISABLED_PREFIX)) {
+    const value = text.slice(DISABLED_PREFIX.length).trim();
+    if (value && !isRuleComment(value)) {
+      return value;
+    }
+  }
+  return text;
+}
+
+export function setRuleLineEnabled(line: string, enabled: boolean): string {
+  const text = line.trim();
+  if (ruleLineText(line) !== text) {
+    return enabled ? line.trimStart().slice(DISABLED_PREFIX.length) : line;
+  }
+  return enabled || !text || isRuleComment(text) ? line : DISABLED_PREFIX + line;
+}
+
+export interface RuleCounts {
+  total: number;
+  disabled: number;
+}
+
+export function countRuleLines(content: string): RuleCounts {
+  const counts: RuleCounts = { total: 0, disabled: 0 };
+  for (const raw of content.split('\n')) {
+    const line = raw.trim();
+    if (line && !isRuleComment(line)) {
+      counts.total++;
+    } else if (line && ruleLineText(line) !== line) {
+      counts.total++;
+      counts.disabled++;
+    }
+  }
+  return counts;
+}
+
 export class RuleEditorLineSource implements IDataSource {
   private lines: string[] = [];
+  private lineBreak: string = '\n';
   private indices: number[] = [];
   private comments: number = 0;
+  private disabled: number = 0;
+  private rules: number = 0;
+  private firstRule: number = -1;
+  private lastRule: number = -1;
   private listeners: Set<DataChangeListener> = new Set<DataChangeListener>();
 
-  reload(content: string): void {
-    this.lines = content.split('\n');
+  reload(content: string, search: string = ''): void {
+    const query = search.trim().toLowerCase();
+    this.lineBreak = content.includes('\r\n') ? '\r\n' : '\n';
+    this.lines = content.split(/\r?\n/);
     this.indices = [];
     this.comments = 0;
+    this.disabled = 0;
+    this.rules = 0;
+    this.firstRule = -1;
+    this.lastRule = -1;
     for (let index = 0; index < this.lines.length; index++) {
       const line: string = this.lines[index].trim();
       if (line.length > 0) {
-        this.indices.push(index);
-        if (isRuleComment(line)) {
+        const text = ruleLineText(line);
+        if (isRuleComment(text)) {
           this.comments++;
+        } else {
+          if (this.rules === 0) {
+            this.firstRule = index;
+          }
+          this.lastRule = index;
+          this.rules++;
+          if (text !== line) {
+            this.disabled++;
+          }
+        }
+        if (!query || text.toLowerCase().includes(query)) {
+          this.indices.push(index);
         }
       }
     }
@@ -60,11 +126,54 @@ export class RuleEditorLineSource implements IDataSource {
     return this.comments;
   }
 
+  ruleCount(): number {
+    return this.rules;
+  }
+
+  disabledCount(): number {
+    return this.disabled;
+  }
+
+  edgeIndex(first: boolean): number {
+    return first ? this.firstRule : this.lastRule;
+  }
+
+  visiblePosition(index: number): number {
+    return this.indices.indexOf(index);
+  }
+
+  moveVisibleRule(from: number, to: number): string | undefined {
+    if (from < 0 || to < 0 || from >= this.indices.length || to >= this.indices.length) {
+      return undefined;
+    }
+    return this.moveRule(this.indices[from], this.indices[to]);
+  }
+
+  // Move the original line, including its disabled marker. Keep file headers
+  // and trailing comments outside the range even when dragging over them.
+  moveRule(index: number, target: number): string | undefined {
+    const raw = this.lines[index];
+    if (!raw || !raw.trim() || isRuleComment(ruleLineText(raw)) || target < 0 || target >= this.lines.length) {
+      return undefined;
+    }
+    const destination = Math.max(this.firstRule, Math.min(this.lastRule, target));
+    if (index === destination) {
+      return undefined;
+    }
+    const lines = this.lines.slice();
+    lines.splice(index, 1);
+    lines.splice(destination, 0, raw);
+    return lines.join(this.lineBreak);
+  }
+
   getData(position: number): RuleLineItem {
     const index: number = this.indices[position];
-    const line: string = this.lines[index].trim();
-    const comment: boolean = isRuleComment(line);
-    return { line, index, domain: comment ? '' : (parseVisualDnsRule(line)?.domain ?? ''), comment };
+    const raw = this.lines[index].trim();
+    const line = ruleLineText(raw);
+    const comment = isRuleComment(line);
+    const rule = comment ? undefined : parseVisualDnsRule(line);
+    const domain = rule?.scope === 'wildcard' ? '*.' + rule.domain : (rule?.domain ?? '');
+    return { line, index, domain, comment, disabled: raw !== line };
   }
 
   registerDataChangeListener(listener: DataChangeListener): void {

@@ -5,11 +5,13 @@ package main
 import "C"
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -59,6 +62,27 @@ func parseTunnelRules(text string) (map[netip.AddrPort]struct{}, error) {
 		}
 	}
 	return rules, nil
+}
+
+// An empty path disables HTTP filtering, including in DNS allowlist mode.
+//
+//export ShieldTunnelSetImageRules
+func ShieldTunnelSetImageRules(path *C.char) *C.char {
+	name := C.GoString(path)
+	if name == "" {
+		activeImages.Store(nil)
+		return nil
+	}
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	policy, err := compileImages(string(data))
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	activeImages.Store(policy)
+	return nil
 }
 
 //export ShieldTunnelValidateRules
@@ -117,9 +141,10 @@ func ShieldTunnelStop() {
 	<-tunnel.done
 	tunnel.clients.Wait()
 	tunnel = nil
+	activeImages.Store(nil)
 }
 
-func (t *appTunnel) record(network, action string, dst netip.AddrPort) {
+func (t *appTunnel) record(network, action string, dst netip.AddrPort, reason string) {
 	t.logMu.Lock()
 	defer t.logMu.Unlock()
 	// Retention rotates by rename. Reopen on each connection event so a live
@@ -129,7 +154,10 @@ func (t *appTunnel) record(network, action string, dst netip.AddrPort) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "%s\t%s\t%s\t%s\n", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst)
+	if reason != "" {
+		reason = "\t" + reason
+	}
+	fmt.Fprintf(f, "%s\t%s\t%s\t%s%s\n", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst, reason)
 }
 
 func (t *appTunnel) dial(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {
@@ -137,23 +165,32 @@ func (t *appTunnel) dial(ctx context.Context, network string, dst netip.AddrPort
 	_, blockIP := t.rules[netip.AddrPortFrom(ip, 0)]
 	_, blockEndpoint := t.rules[dst]
 	if blockIP || blockEndpoint || (t.blockIPv6 && ip.Is6()) {
-		t.record(network, "blocked", dst)
+		t.record(network, "blocked", dst, "")
 		return nil, os.ErrPermission
 	}
 	remote, action := dst, "allowed"
 	if dst.Port() == 53 {
 		remote, action = t.dns, "dns"
 	} else if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
-		t.record(network, "blocked", dst)
+		t.record(network, "blocked", dst, "")
 		return nil, os.ErrPermission
 	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	conn, err := dialer.DialContext(ctx, network, remote.String())
 	if err != nil {
-		action = "failed"
-	}
-	if action != "dns" {
-		t.record(network, action, dst)
+		var errno syscall.Errno
+		reason := "dial_error"
+		switch {
+		case errors.Is(err, context.Canceled):
+			return nil, err
+		case errors.Is(err, context.DeadlineExceeded):
+			reason = "timeout"
+		case errors.As(err, &errno):
+			reason = errno.Error()
+		}
+		t.record(network, "failed", dst, reason)
+	} else if action != "dns" {
+		t.record(network, action, dst, "")
 	}
 	return conn, err
 }
@@ -164,7 +201,16 @@ func (t *appTunnel) serve() {
 	for {
 		client, err := t.listener.AcceptTCP()
 		if err != nil {
-			return
+			if t.ctx.Err() != nil {
+				return
+			}
+			// A temporary descriptor shortage must not kill the listener.
+			select {
+			case <-t.ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+				continue
+			}
 		}
 		select {
 		case slots <- struct{}{}:
@@ -277,16 +323,24 @@ func (t *appTunnel) handleTCP(client *net.TCPConn, dst netip.AddrPort) {
 	if tunnelReply(client, 0, 0) != nil {
 		return
 	}
+	var fromClient, fromRemote io.Reader = client, remote
+	if dst.Port() == 80 && activeImages.Load() != nil {
+		in, out := bufio.NewReaderSize(client, 32768), bufio.NewReaderSize(remote, 32768)
+		if relayImageHTTP(client, remote, in, out) {
+			return
+		}
+		fromClient, fromRemote = in, out
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := io.Copy(remote, client); err != nil {
+		if _, err := io.Copy(remote, fromClient); err != nil {
 			remote.Close()
 		} else {
 			remote.CloseWrite()
 		}
 	}()
-	if _, err := io.Copy(client, remote); err != nil {
+	if _, err := io.Copy(client, fromRemote); err != nil {
 		client.Close()
 	} else {
 		client.CloseWrite()
@@ -322,8 +376,9 @@ func (t *appTunnel) relayDatagrams(ctx context.Context, relay *net.UDPConn, peer
 	var mu sync.Mutex
 	var workers sync.WaitGroup
 	flows := make(map[netip.AddrPort]net.Conn)
-	// A rejected endpoint is cached during the association so retransmissions
-	// do not turn a single rejected flow into thousands of entries.
+	// Keep failures separate from live sockets. A transient error should
+	// neither consume a flow slot nor disable this peer for the whole session.
+	retryAfter := make(map[netip.AddrPort]time.Time)
 	defer workers.Wait()
 	defer cancel()
 	buf := make([]byte, 65535)
@@ -345,42 +400,59 @@ func (t *appTunnel) relayDatagrams(ctx context.Context, relay *net.UDPConn, peer
 		if dst.Port() == 0 {
 			continue
 		}
+		if until, ok := retryAfter[dst]; ok {
+			if time.Now().Before(until) {
+				continue
+			}
+			delete(retryAfter, dst)
+		}
 		mu.Lock()
 		conn, exists := flows[dst]
-		if !exists && len(flows) < 32 {
-			conn, _ = t.dial(ctx, "udp", dst)
-			flows[dst] = conn
-			if conn != nil {
-				header := append([]byte(nil), buf[:4+length]...)
-				workers.Add(1)
-				go func() {
-					defer workers.Done()
-					stop := context.AfterFunc(ctx, func() { conn.Close() })
-					defer stop()
-					defer conn.Close()
-					defer func() {
-						mu.Lock()
-						delete(flows, dst)
-						mu.Unlock()
-					}()
-					reply := make([]byte, 65535)
-					copy(reply, header)
-					for {
-						conn.SetReadDeadline(time.Now().Add(time.Minute))
-						size, err := conn.Read(reply[len(header):])
-						if err != nil {
-							return
-						}
-						if _, err := relay.WriteToUDPAddrPort(reply[:len(header)+size], src); err != nil {
-							return
-						}
-					}
-				}()
-			}
-		}
+		canDial := !exists && len(flows) < 32
 		mu.Unlock()
+		if canDial {
+			conn, err = t.dial(ctx, "udp", dst)
+			if err != nil {
+				if len(retryAfter) >= 32 {
+					clear(retryAfter)
+				}
+				retryAfter[dst] = time.Now().Add(time.Second)
+				continue
+			}
+			mu.Lock()
+			flows[dst] = conn
+			mu.Unlock()
+			header := append([]byte(nil), buf[:4+length]...)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				stop := context.AfterFunc(ctx, func() { conn.Close() })
+				defer stop()
+				defer conn.Close()
+				defer func() {
+					mu.Lock()
+					delete(flows, dst)
+					mu.Unlock()
+				}()
+				reply := make([]byte, 65535)
+				copy(reply, header)
+				for {
+					conn.SetReadDeadline(time.Now().Add(time.Minute))
+					size, err := conn.Read(reply[len(header):])
+					if err != nil {
+						return
+					}
+					if _, err := relay.WriteToUDPAddrPort(reply[:len(header)+size], src); err != nil {
+						return
+					}
+				}
+			}()
+		}
 		if conn != nil {
-			conn.Write(buf[4+length : n])
+			if _, err := conn.Write(buf[4+length : n]); err != nil {
+				// Wake the reader so its deferred cleanup retires this socket.
+				conn.Close()
+			}
 		}
 	}
 }

@@ -230,6 +230,12 @@ interface AghAdvancedConfig {
   ratelimit: number;
 }
 
+interface UnderlyingNetwork {
+  dns: string[];
+  netId: number;
+  ipv4Only: boolean;
+}
+
 export default class MyVpnExtAbility extends VpnExtensionAbility {
   private vpnConnection?: vpnExtension.VpnConnection;
   private tunFd: number = -1;
@@ -245,6 +251,8 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private upstreamManual: string = UPSTREAM_DNS_IP;
   private filterMode: string = FILTER_MODE_LIGHTWEIGHT;
   private blockAaaa: boolean = false;
+  private tunnelIpv4Only: boolean = false;
+  private closing: boolean = false;
   private blockIpv6Connections: boolean = false;
   private aghConfigFilePath: string = '';
   private aghWorkDirPath: string = '';
@@ -328,7 +336,11 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     this.writeStatus('starting', false, 'Preparing DNS filter runtime.');
     this.vpnConnection = vpnExtension.createVpnConnection(this.context);
     this.setupVpn().catch((err: BusinessError) => {
+      if (this.closing) {
+        return;
+      }
       const message = this.errorMessage(err);
+      this.appendDebugLog(`==/vpn_ext/setup_error/ phase=${this.lastPhase} ${message}`);
       this.writeStatus('error', false, message);
       hilog.error(DOMAIN, TAG, '==/vpn_ext/setup_error/ %{public}s', message);
       this.destroyVpn().catch(() => {
@@ -337,6 +349,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   }
 
   onDestroy(): void {
+    this.appendDebugLog(`==/vpn_ext/on_destroy/ phase=${this.lastPhase} reconfiguring=${this.reconfiguring}`);
     hilog.info(DOMAIN, TAG, '%{public}s', '==/vpn_ext/onDestroy/');
     this.destroyVpn().catch((err: BusinessError) => {
       hilog.error(DOMAIN, TAG, '==/vpn_ext/destroy_error/ %{public}s', this.errorMessage(err));
@@ -682,25 +695,43 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   // Wi-Fi this returns the DHCP-pushed resolver(s) (e.g. the gateway). Best
   // effort: any failure (e.g. missing permission) degrades to public resolvers
   // only.
-  private async queryUnderlyingDnsServers(): Promise<string[]> {
-    const result: string[] = [];
+  private async queryUnderlyingNetwork(): Promise<UnderlyingNetwork> {
+    const result: UnderlyingNetwork = { dns: [], netId: 0, ipv4Only: false };
     try {
       const netHandle: connection.NetHandle = await connection.getDefaultNet();
       if (netHandle.netId === 0) {
         return result;
       }
       const props: connection.ConnectionProperties = await connection.getConnectionProperties(netHandle);
+      result.netId = netHandle.netId;
+      // An IPv4 DNS server can serve IPv6 clients. Check actual addresses
+      // and routes instead. Missing link data must not disable IPv6.
+      const addresses: connection.LinkAddress[] = props.linkAddresses ?? [];
+      const routes: connection.RouteInfo[] = props.routes ?? [];
+      const hasV4 = addresses.some((link: connection.LinkAddress) => link.address.address.includes('.'));
+      const hasV6 = addresses.some((link: connection.LinkAddress) => {
+        const ip = link.address.address.toLowerCase();
+        return ip.includes(':') && !/^fe[89ab][0-9a-f]:/.test(ip) && ip !== '::' && ip !== '::1';
+      });
+      const defaultV6 = routes.some((route: connection.RouteInfo) =>
+        route.destination.prefixLength === 0 && route.destination.address.address.includes(':'));
+      result.ipv4Only = hasV4 && !hasV6 && !defaultV6;
       const servers: connection.NetAddress[] = props.dnses ?? [];
       servers.forEach((s: connection.NetAddress) => {
         const ip: string = (s.address ?? '').trim();
-        if (ip.length > 0 && this.isLikelyIpAddress(ip) && !result.includes(ip)) {
-          result.push(ip);
+        if (ip.length > 0 && this.isLikelyIpAddress(ip) && !result.dns.includes(ip)) {
+          result.dns.push(ip);
         }
       });
     } catch (err) {
       this.appendDebugLog(`==/vpn_ext/underlying_dns_error/ ${this.errorMessage(err)}`);
     }
     return result;
+  }
+
+  private networkSignature(network: UnderlyingNetwork): string {
+    const dns = this.dnsCaptureRouteIps(network.dns).join(',');
+    return this.appTunnelRules === undefined ? dns : `${network.netId}:${network.ipv4Only}:${dns}`;
   }
 
   private logVpnConfig(): void {
@@ -727,10 +758,11 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     }
 
     await this.createTunAndStartFilter();
+    if (this.closing) {
+      return;
+    }
 
-    // startDnsFilter already loaded the current rules and upstream, so seed the
-    // baselines to avoid a redundant reload/apply on the first watch tick.
-    this.lastRulesSignature = this.rulesFileSignature();
+    // The rules baseline is captured before loading the native index.
     this.lastUpstreamSignature = this.upstreamFileSignature();
     this.startStatusPump();
     // Re-pull the underlying DNS into the tun whenever the network changes
@@ -765,20 +797,30 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.writeStatus('creating', false, 'Creating VPN and preparing the local filter engine.');
       // Capture DNS sent to the underlying network's resolvers and common public
       // resolvers (not just our advertised 10.8.0.1) so filtering survives Wi-Fi.
-      const underlyingDns: string[] = await this.queryUnderlyingDnsServers();
+      const network = await this.queryUnderlyingNetwork();
+      if (this.closing) {
+        return;
+      }
+      const underlyingDns = network.dns;
+      this.tunnelIpv4Only = tunnelRules !== undefined && network.ipv4Only;
       // Auto mode: resolve the effective upstream from the live system/router DNS
       // (falls back to the manual list). Both engines read this.upstreamDnsIp below.
       this.upstreamDnsIp = this.computeEffectiveUpstream(underlyingDns);
       this.appendDebugLog(`==/vpn_ext/upstream_effective/ auto=${this.upstreamAuto} upstream=${this.upstreamDnsIp.replace(/\n/g, ',')}`);
       const dnsCaptureIps: string[] = this.dnsCaptureRouteIps(underlyingDns);
-      this.lastDnsCaptureSignature = dnsCaptureIps.join(',');
+      this.lastDnsCaptureSignature = this.networkSignature(network);
       this.appendDebugLog(`==/vpn_ext/dns_capture_routes/ underlying=[${underlyingDns.join(',')}] captured=${dnsCaptureIps.length}`);
-      this.appendDebugLog(`==/vpn_ext/ipv6_policy/ block_aaaa=${this.blockAaaa} block_connections=${this.blockIpv6Connections}`);
+      this.appendDebugLog(`==/vpn_ext/ipv6_policy/ net=${network.netId} ipv4_only=${this.tunnelIpv4Only} block_aaaa=${this.blockAaaa || this.tunnelIpv4Only} block_connections=${this.blockIpv6Connections}`);
       hilog.info(DOMAIN, TAG, '==/vpn_ext/ipv6_policy/ block_aaaa=%{public}d block_connections=%{public}d',
-        this.blockAaaa ? 1 : 0, this.blockIpv6Connections ? 1 : 0);
+        this.blockAaaa || this.tunnelIpv4Only ? 1 : 0, this.blockIpv6Connections ? 1 : 0);
       hilog.info(DOMAIN, TAG, '==/vpn_ext/dns_capture_routes/ underlying=%{public}s captured=%{public}d',
         underlyingDns.join(','), dnsCaptureIps.length);
-      this.tunFd = await this.vpnConnection.create(this.buildVpnConfig(dnsCaptureIps));
+      const fd = await this.vpnConnection.create(this.buildVpnConfig(dnsCaptureIps));
+      if (this.closing) {
+        await this.vpnConnection.destroy();
+        return;
+      }
+      this.tunFd = fd;
       hilog.info(DOMAIN, TAG, '==/vpn_ext/tun_created/ fd=%{public}d', this.tunFd);
       this.appendDebugLog(`==/vpn_ext/tun_created/ fd=${this.tunFd}`);
       if (this.tunFd < 0) {
@@ -828,9 +870,12 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
             throw new Error('Failed to write the DNS allowlist rules.');
           }
         }
+        // Snapshot before native index construction. A concurrent save during
+        // a large list load must be noticed by the next watcher tick.
+        this.lastRulesSignature = this.rulesFileSignature();
         nativeError = tunnelRules !== undefined ?
           vpnclientbridge.startLwDnsServer('127.0.0.1', AGH_DNS_PORT, this.upstreamDnsIp, activeRulesPath,
-            this.queryLogFilePath, this.dnsCacheTtlSeconds, this.blockAaaa, allowlist !== undefined, true) :
+            this.queryLogFilePath, this.dnsCacheTtlSeconds, this.blockAaaa || this.tunnelIpv4Only, allowlist !== undefined, true) :
           vpnclientbridge.startDnsFilter(
           this.tunFd,
           DNS_SERVER_IP,
@@ -861,7 +906,8 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       if (tunnelRules !== undefined) {
         const logPath = `${this.context.filesDir}/${VPN_DIR_NAME}/${APP_TUNNEL_LOG_FILE}`;
         nativeError = vpnclientbridge.startAppTunnel(this.tunFd, TUN_ADDRESS_IP, TUN_ADDRESS_IPV6,
-          AGH_DNS_PORT, this.blockIpv6Connections, tunnelRules, logPath);
+          AGH_DNS_PORT, this.blockIpv6Connections, tunnelRules, logPath,
+          this.appSplitDnsAllowlist === undefined ? this.rulesFilePath : '');
         if (nativeError !== undefined) {
           throw new Error(nativeError);
         }
@@ -885,31 +931,41 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.appendDebugLog('==/vpn_ext/reapply_begin/');
+    this.writeStatus('creating', false, 'Reconfiguring the VPN for the current network.');
     const nativeStopErr: string | undefined = vpnclientbridge.stopDnsFilter();
     if (nativeStopErr !== undefined) {
       this.appendDebugLog(`==/vpn_ext/reapply_native_stop_error/ ${nativeStopErr}`);
     }
+    const previousConnection = this.vpnConnection;
+    this.vpnConnection = undefined;
     try {
-      await this.vpnConnection.destroy();
+      await previousConnection.destroy();
     } catch (err) {
       this.appendDebugLog(`==/vpn_ext/reapply_destroy_error/ ${this.errorMessage(err)}`);
     }
     this.tunFd = -1;
+    if (this.closing) {
+      return;
+    }
     // Rebuild on a fresh VpnConnection instead of reusing the just-destroyed one,
     // so we never depend on create()-after-destroy being supported on the same
     // handle. createVpnConnection only allocates a lightweight JS handle; the
     // system VPN authorization for this extension persists across it.
-    this.vpnConnection = vpnExtension.createVpnConnection(this.context);
     try {
+      this.vpnConnection = vpnExtension.createVpnConnection(this.context);
       await this.createTunAndStartFilter();
     } catch (err) {
+      if (this.closing) {
+        return;
+      }
       this.writeStatus('error', false, this.errorMessage(err));
       await this.destroyVpn();
       throw new Error(this.errorMessage(err));
     }
-    // The native filter just reloaded rules/upstream from disk, so reseed the
-    // watch baselines to avoid a redundant reload on the next tick.
-    this.lastRulesSignature = this.rulesFileSignature();
+    if (this.closing) {
+      return;
+    }
+    // Refresh only the upstream baseline. Rules may have changed during startup.
     this.lastUpstreamSignature = this.upstreamFileSignature();
     this.writeStatus(
       'running',
@@ -1000,19 +1056,23 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         if (this.tunFd < 0) {
           break;  // VPN not active; nothing to reconfigure
         }
-        const underlyingDns: string[] = await this.queryUnderlyingDnsServers();
+        const network = await this.queryUnderlyingNetwork();
+        if (this.closing) {
+          break;
+        }
+        const underlyingDns = network.dns;
         const appSplitChanged: boolean = this.appSplitDirty;
         this.appSplitDirty = false;
         if (appSplitChanged) {
           // Per-app lists are fixed at tun creation; rebuild regardless of DNS.
           this.appendDebugLog(`==/vpn_ext/app_split_reconfigure/ reason=${reason}`);
           await this.reapplyVpnConfig();
-        } else if (underlyingDns.length === 0) {
+        } else if (underlyingDns.length === 0 && (this.appTunnelRules === undefined || network.netId === 0)) {
           // No usable default network yet (transient loss / mid-switch). Keep the
           // current routes; a later netAvailable carrying real DNS reconfigures.
           this.appendDebugLog(`==/vpn_ext/net_change_skip_empty/ reason=${reason}`);
         } else {
-          const signature: string = this.dnsCaptureRouteIps(underlyingDns).join(',');
+          const signature = this.networkSignature(network);
           if (signature === this.lastDnsCaptureSignature) {
             this.appendDebugLog(`==/vpn_ext/net_change_noop/ reason=${reason} underlying=[${underlyingDns.join(',')}]`);
           } else {
@@ -1029,7 +1089,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     }
   }
 
-  private startStatusPump(): void {
+  private startStatusPump(intervalMs: number = 1000): void {
     if (this.statusTimer >= 0) {
       clearInterval(this.statusTimer);
     }
@@ -1039,6 +1099,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         return;
       }
       if (this.appTunnelRules !== undefined && !vpnclientbridge.appTunnelRunning()) {
+        this.appendDebugLog('==/vpn_ext/app_tunnel_exited/');
         this.writeStatus('error', false, 'The app tunnel stopped unexpectedly.');
         void this.destroyVpn();
         return;
@@ -1046,19 +1107,30 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.checkRulesReload();
       this.checkUpstreamReload();
       this.checkAppSplitReload();
+      if (this.reconfiguring) {
+        return;
+      }
       this.checkLogMaintenance();
       // Pick up live notify.json edits (toggle / interval / language) and refresh
       // the persistent stats notification. Runs before the idle early-return
       // below so the notification stays live even while the UI isn't watching.
       this.checkNotifyConfigReload();
-      this.checkNotifyCountsReload();
-      this.updateStatsNotification(false);
+      if (this.notificationEnabled) {
+        this.checkNotifyCountsReload();
+        this.updateStatsNotification(false);
+      }
       // Repeat the steady-state "running" stamp every second only while the UI
       // is actually watching; otherwise a slow heartbeat keeps the snapshot
       // alive for the watchdog without waking flash every second all day.
       // Phase transitions elsewhere still call writeStatus directly and are
       // never deferred.
-      if (!this.isUiWatching() && Date.now() - this.lastStatusWriteMs < IDLE_STATUS_HEARTBEAT_MS) {
+      const watching = this.isUiWatching();
+      // Remain below the UI's 5 s launch grace even on the idle cadence.
+      const nextInterval = watching || this.notificationEnabled ? 1000 : 3000;
+      if (intervalMs !== nextInterval) {
+        this.startStatusPump(nextInterval);
+      }
+      if (!watching && Date.now() - this.lastStatusWriteMs < IDLE_STATUS_HEARTBEAT_MS) {
         return;
       }
       this.writeStatus(
@@ -1066,7 +1138,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         true,
         this.runningVpnNote()
       );
-    }, 1000);
+    }, intervalMs);
   }
 
   // True while the UI marks itself visible by touching vpn/ui_watch (it stops
@@ -1511,7 +1583,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       '  bind_hosts:',
       '    - 127.0.0.1',
       `  port: ${AGH_DNS_PORT}`,
-      `  aaaa_disabled: ${this.blockAaaa}`,
+      `  aaaa_disabled: ${this.blockAaaa || this.tunnelIpv4Only}`,
       '  upstream_dns:',
       upstreamLines,
       '  bootstrap_dns:',
@@ -1521,16 +1593,11 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       `  cache_size: ${cacheSize}`,
       `  cache_optimistic: ${cacheOptimistic ? 'true' : 'false'}`,
       `  ratelimit: ${ratelimit}`,
-      // The app's query list is fed by ingesting data/querylog.json. By default
-      // AdGuardHome buffers up to size_memory=1000 entries in RAM and only then
-      // appends them to the file (the web panel reads RAM+file, so it looks live
-      // while the file — and the app — stays stale). size_memory: 1 flushes each
-      // entry immediately; interval: 24h keeps the shared file small (the app
-      // copies rows into its own DB anyway).
+      // Embedded AGH flushes after 500 ms or half a ring, and again on shutdown.
       'querylog:',
       '  enabled: true',
       '  file_enabled: true',
-      '  size_memory: 1',
+      '  size_memory: 1024',
       '  interval: 24h',
       // The app keeps its own persistent counters (DnsStats); AdGuardHome's
       // statistics module would redundantly maintain stats.db on disk. Disabling
@@ -1638,7 +1705,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private rulesFileSignature(): string {
     try {
       const stat = fileIo.statSync(this.rulesFilePath);
-      return `${stat.mtime}:${stat.size}`;
+      return `${stat.ino}:${stat.mtime}:${stat.size}`;
     } catch (_) {
       return '';
     }
@@ -1677,7 +1744,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     if (this.filterMode === FILTER_MODE_FULL) {
       return;
     }
-    const underlyingDns: string[] = this.upstreamAuto ? await this.queryUnderlyingDnsServers() : [];
+    const underlyingDns: string[] = this.upstreamAuto ? (await this.queryUnderlyingNetwork()).dns : [];
     const nextUpstream: string = this.computeEffectiveUpstream(underlyingDns);
     if (nextUpstream === this.upstreamDnsIp) {
       return;
@@ -1709,14 +1776,13 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     if (signature.length === 0 || signature === this.lastRulesSignature) {
       return;
     }
-    this.lastRulesSignature = signature;
-
     try {
       const err: string | undefined = vpnclientbridge.reloadDnsRules(this.rulesFilePath);
       if (err !== undefined) {
         hilog.error(DOMAIN, TAG, '==/vpn_ext/rules_reload_error/ %{public}s', err);
         this.appendDebugLog(`==/vpn_ext/rules_reload_error/ ${err}`);
       } else {
+        this.lastRulesSignature = signature;
         hilog.info(DOMAIN, TAG, '==/vpn_ext/rules_reloaded/ rules=%{public}s', this.rulesFilePath);
         this.appendDebugLog(`==/vpn_ext/rules_reloaded/ rules=${this.rulesFilePath}`);
       }
@@ -1726,6 +1792,10 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   }
 
   private async destroyVpn(): Promise<void> {
+    if (this.closing) {
+      return;
+    }
+    this.closing = true;
     this.unregisterNetworkListener();
     this.cancelStatsNotification();
     if (this.statusTimer >= 0) {
@@ -1806,7 +1876,15 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       effectiveUpstream: this.upstreamDnsIp,
       upstreamAuto: this.upstreamAuto,
     };
-    this.writeTextFile(this.statusFilePath, JSON.stringify(snapshot));
+    // A reader must never see a truncated heartbeat during a concurrent write.
+    const pending = this.statusFilePath + '.pending';
+    if (this.writeTextFile(pending, JSON.stringify(snapshot))) {
+      try {
+        fileIo.renameSync(pending, this.statusFilePath);
+      } catch (err) {
+        this.appendDebugLog(`==/vpn_ext/status_rename_error/ ${this.errorMessage(err)}`);
+      }
+    }
   }
 
   private readTextFile(path: string): string {
@@ -1821,7 +1899,11 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     let f: fileIo.File | undefined = undefined;
     try {
       f = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(f.fd, content);
+      // TRUNC already produced the desired empty file. Some devices reject
+      // a zero-length write when the last active rule is switched off.
+      if (content.length > 0) {
+        fileIo.writeSync(f.fd, content);
+      }
       return true;
     } catch (err) {
       hilog.error(DOMAIN, TAG, '==/vpn_ext/write_file_error/ path=%{public}s err=%{public}s', path,

@@ -26,7 +26,7 @@ import {
 } from '../data/LogRetention';
 import { ConfigSyncConfirmation, ConfigSyncDevice, configSync } from '../data/ConfigSync';
 import { formatRuleEditTemplate, formatVisualDnsRule, normalizeDomainPattern, normalizeRuleDomain,
-  parseVisualDnsRule, ruleEditTemplate,
+  parseVisualDnsRule, ruleEditTemplate, ruleLineText, setRuleLineEnabled, countRuleLines,
   RuleEditorLineSource, RuleEditTemplate, RuleLineItem, RuleMatchScope, RuleQueryType,
   VisualDnsRule } from '../data/DnsRuleComposer';
 import { aghSubscriptionId, seedAghSubscriptionCache, subscriptionCacheName } from '../data/SubscriptionCache';
@@ -153,7 +153,7 @@ const ME_PAGE_APP_SPLIT = 'appSplit';
 const IDLE_STATUS_HEARTBEAT_MS = 30000;
 const STATUS_IDLE_STALE_TIMEOUT_MS = IDLE_STATUS_HEARTBEAT_MS + 5000;
 // How long after the page becomes visible the extension is expected to be back
-// on the 1s cadence (ui_watch noticed ≤1s + a pump tick + our read tick).
+// on the 1s cadence (ui_watch noticed ≤3s + a pump tick + our read tick).
 const UI_WATCH_RESUME_GRACE_MS = 10000;
 const WANT_STATUS_FILE_PATH = 'statusFilePath';
 const WANT_RULES_FILE_PATH = 'rulesFilePath';
@@ -227,10 +227,10 @@ type LanguageKey =
   | 'rulePreviewEmpty' | 'ruleInvalidDomain' | 'ruleSingleLineOnly' | 'ruleMoreActions' | 'ruleEditLine' | 'ruleUpdateLine'
   | 'ruleDomainAndSubdomains' | 'ruleDomainOnlyPreview' | 'ruleSubdomainsOnlyPreview' | 'ruleBlockPreview' | 'ruleAllowPreview'
   | 'rulePreviewAllQueries' | 'rulePreviewIpv4Queries' | 'rulePreviewIpv6Queries' | 'rulePreviewSource'
-  | 'rulePreviewHostsAddress' | 'rulePreviewNeedsFullEngine' | 'rulePreviewComment' | 'rulePreviewAdvanced'
+  | 'rulePreviewHostsAddress' | 'rulePreviewComment' | 'rulePreviewAdvanced'
   | 'rulePreviewDomainConditions' | 'rulePreviewRegexBlock' | 'rulePreviewRegexAllow'
   | 'rulePrioritySwitch' | 'rulePreviewPriorityBlock' | 'rulePreviewPriorityAllow'
-  | 'ruleImageCondition' | 'ruleAnyResource' | 'ruleImagesOnly' | 'rulePreviewImageLite' | 'rulePreviewImageFull'
+  | 'ruleImageCondition' | 'ruleAnyResource' | 'ruleImagesOnly' | 'rulePreviewImage'
   | 'ruleDomainPatternField' | 'rulePatternScope' | 'rulePreviewPatternTarget' | 'ruleInvalidDomainPattern'
   | 'ruleRegexField' | 'ruleExpressionField'
   | 'continueLabel' | 'keepAliveWarnTitle' | 'keepAliveWarnMessage'
@@ -516,7 +516,6 @@ function resolveStringResource(key: LanguageKey): number {
     case 'rulePreviewIpv6Queries': return $r('app.string.rulePreviewIpv6Queries').id;
     case 'rulePreviewSource': return $r('app.string.rulePreviewSource').id;
     case 'rulePreviewHostsAddress': return $r('app.string.rulePreviewHostsAddress').id;
-    case 'rulePreviewNeedsFullEngine': return $r('app.string.rulePreviewNeedsFullEngine').id;
     case 'rulePreviewComment': return $r('app.string.rulePreviewComment').id;
     case 'rulePreviewAdvanced': return $r('app.string.rulePreviewAdvanced').id;
     case 'rulePreviewDomainConditions': return $r('app.string.rulePreviewDomainConditions').id;
@@ -528,8 +527,7 @@ function resolveStringResource(key: LanguageKey): number {
     case 'ruleImageCondition': return $r('app.string.ruleImageCondition').id;
     case 'ruleAnyResource': return $r('app.string.ruleAnyResource').id;
     case 'ruleImagesOnly': return $r('app.string.ruleImagesOnly').id;
-    case 'rulePreviewImageLite': return $r('app.string.rulePreviewImageLite').id;
-    case 'rulePreviewImageFull': return $r('app.string.rulePreviewImageFull').id;
+    case 'rulePreviewImage': return $r('app.string.rulePreviewImage').id;
     case 'ruleDomainPatternField': return $r('app.string.ruleDomainPatternField').id;
     case 'rulePatternScope': return $r('app.string.rulePatternScope').id;
     case 'rulePreviewPatternTarget': return $r('app.string.rulePreviewPatternTarget').id;
@@ -633,7 +631,7 @@ const LEGACY_DEFAULT_RULES_TEXT = [
   '||googlesyndication.com^'
 ].join('\n');
 
-const STATUS_STALE_TIMEOUT_MS = 4000;
+const STATUS_STALE_TIMEOUT_MS = 8000;
 
 interface NativeStats {
   running: boolean;
@@ -708,6 +706,7 @@ interface AghQueryLogLine {
   QH?: string;
   QT?: string;
   Answer?: string;
+  OrigAnswer?: string;
   Cached?: boolean;
   Result?: AghQueryLogResult;
 }
@@ -744,7 +743,7 @@ interface QuickRuleDialogButton {
   action: () => void;
 }
 
-// A user-managed online filter list (full-mode AdGuardHome subscription).
+// An online filter shared by both DNS engines.
 interface FilterSubscription {
   id: number;
   name: string;
@@ -1122,9 +1121,15 @@ struct Index {
   @State editingRuleNameText: string = '';
   @State ruleEditorDraft: string = '';
   @State ruleEditorTextMode: boolean = false;
+  private ruleTextController: RichEditorController = new RichEditorController();
   @State ruleEditorLineCount: number = 0;
   @State ruleEditorCommentCount: number = 0;
+  @State ruleEditorDisabledCount: number = 0;
+  @State ruleEditorTotal: number = 0;
+  @State ruleSearch: string = '';
+  @State ruleSaveFailures: number = 0;
   private ruleEditorLines: RuleEditorLineSource = new RuleEditorLineSource();
+  private ruleEditorScroller: Scroller = new Scroller();
   @State editingRuleLineIndex: number = -1;
   @State ruleComposerOpen: boolean = false;
   @State ruleComposerRaw: boolean = false;
@@ -1136,7 +1141,6 @@ struct Index {
   @State ruleComposerQueryType: RuleQueryType = 'all';
   @State ruleComposerImageOnly: boolean = false;
   @State ruleComposerImportant: boolean = false;
-  @State ruleComposerShowImageCondition: boolean = false;
   @State ruleComposerError: string = '';
   @State domainSortDescending: boolean = true;
   @State domainActionFilter: QueryActionFilter = 'all';
@@ -1190,7 +1194,7 @@ struct Index {
   @State dnsProxyActivePort: number = 0;
   @State aghActiveHttpPort: number = 0;
   @State showAghWebSheet: boolean = false;
-  // Full-mode AdGuardHome extras: online subscriptions, DNS rewrites, advanced DNS.
+  // Shared subscriptions and full-mode DNS settings.
   @State filterSubscriptions: FilterSubscription[] = [];
   @State dnsRewrites: DnsRewriteRule[] = [];
   @State advancedDns: AdvancedDnsConfig = defaultAdvancedDnsConfig();
@@ -1206,6 +1210,8 @@ struct Index {
   @State subContentLoading: boolean = false;
   @State subContentError: string = '';
   private subContentRequestSeq: number = 0;
+  private subFetchSeq: number = 0;
+  private subFetches: Map<string, number> = new Map<string, number>();
   @State showRewritesSheet: boolean = false;
   @State rewriteAddDomainInput: string = '';
   @State rewriteAddAnswerInput: string = '';
@@ -1275,6 +1281,7 @@ struct Index {
   // ui_watch marker plumbing (see UI_WATCH_FILE_NAME): touched while visible,
   // throttled to one write per UI_WATCH_TOUCH_INTERVAL_MS.
   private uiWatchFilePath: string = '';
+  private lastStatusIssueStamp: string = '-';
   private lastUiWatchTouchMs: number = 0;
   private notifyConfigFilePath: string = '';
   private notifyCountsFilePath: string = '';
@@ -1496,15 +1503,24 @@ struct Index {
     this.savePersistState();
   }
 
-  private buildMergedRulesText(): string {
+  private buildMergedRulesText(runtime: boolean = true): string {
     const chunks: string[] = [];
+    let customStarted = false;
     this.ruleProfiles.forEach((profile: RuleProfile) => {
       if (!profile.enabled) {
         return;
       }
-      const normalized: string = this.normalizeRuleContent(profile.content).trim();
+      let normalized = this.normalizeRuleContent(profile.content).trim();
+      if (runtime && normalized.includes('! hcs:disabled ')) {
+        normalized = normalized.split('\n').filter((line: string) => ruleLineText(line) === line.trim()).join('\n').trim();
+      }
       if (normalized.length > 0) {
-        chunks.push(normalized);
+        if (runtime && profile.builtIn && !customStarted) {
+          chunks.push('! hcs:custom');
+          customStarted = true;
+        }
+        // A comment in an imported list must never elevate its priority.
+        chunks.push(runtime ? normalized.replace(/^[^\S\n]*! hcs:(?:custom[^\S\n]*|subs[^\n]*)$/gm, '') : normalized);
       }
     });
     return chunks.join('\n\n');
@@ -1515,7 +1531,38 @@ struct Index {
     return this.language === 'en' ? en : (this.language === 'zhHant' ? zhHant : zhHans);
   }
 
-  // Subscriptions, rewrites and advanced DNS only apply in full mode and only at
+  // Only generated cache basenames go into the runtime manifest. Keep downloaded
+  // rules out of the editor, exports and the custom priority tier.
+  private writeRuntimeRules(text: string): boolean {
+    if (!this.fullModeEnabled) {
+      const files = new Set<string>();
+      for (const sub of this.filterSubscriptions) {
+        if (sub.enabled && sub.state !== 'failed' && this.fileByteSize(this.subCacheFilePath(sub.url)) > 0) {
+          files.add(subscriptionCacheName(sub.url));
+        }
+      }
+      if (files.size > 0) {
+        text = '! hcs:subs ' + Array.from(files).join(' ') + '\n' + text;
+      }
+    }
+    return this.writeAtomicTextFile(this.rulesFilePath, text);
+  }
+
+  private applySubscriptionChanges(): void {
+    if (!this.savePersistState(true)) {
+      this.setConfigFeedback(this.t('saveRulesFailed'));
+      return;
+    }
+    if (this.fullModeEnabled) {
+      this.restartFullEngineForConfig();
+    } else if (this.writeRuntimeRules(this.buildMergedRulesText())) {
+      this.applySavedRules();
+    } else {
+      this.setConfigFeedback(this.t('saveRulesFailed'));
+    }
+  }
+
+  // Rewrites and advanced DNS only apply in full mode and only at
   // filter start. Persist them and, if the full engine is currently running,
   // restart it so the change takes effect now; lightweight mode just persists.
   private applyFullModeConfigChange(): void {
@@ -1561,7 +1608,7 @@ struct Index {
     };
   }
 
-  // ----- Online filter subscriptions (full mode) -----
+  // ----- Online filter subscriptions -----
 
   private nextSubscriptionId(): number {
     let maxId: number = 0;
@@ -1638,7 +1685,7 @@ struct Index {
     this.subAddNameInput = '';
     this.subAddUrlInput = '';
     this.subFeedbackText = this.tri('Added', '已添加', '已新增');
-    this.applyFullModeConfigChange();
+    this.savePersistState();
     // Download + validate the list now; a failure force-disables it.
     void this.downloadAndCacheSubscription(u, true);
   }
@@ -1654,25 +1701,35 @@ struct Index {
 
   private toggleFilterSubscription(id: number, enabled: boolean): void {
     let targetUrl: string = '';
+    let cached = false;
     this.filterSubscriptions = this.filterSubscriptions.map((s: FilterSubscription) => {
       if (s.id === id) {
         targetUrl = s.url;
+        cached = s.state === 'ok' && this.fileByteSize(this.subCacheFilePath(s.url)) > 0;
         return { id: s.id, name: s.name, url: s.url, enabled: enabled,
           state: s.state, lines: s.lines, err: s.err } as FilterSubscription;
       }
       return s;
     });
-    this.applyFullModeConfigChange();
-    // Enabling a list (re)downloads + validates it; failure force-disables it.
-    if (enabled && targetUrl.length > 0) {
+    // Re-enabling a previously validated list works offline. Refresh is explicit.
+    if (!enabled || cached) {
+      this.applySubscriptionChanges();
+      return;
+    }
+    this.savePersistState();
+    if (targetUrl.length > 0) {
       void this.downloadAndCacheSubscription(targetUrl, true);
     }
   }
 
   private removeFilterSubscription(id: number): void {
+    const removed = this.filterSubscriptions.find((s: FilterSubscription) => s.id === id);
+    if (removed) {
+      this.subFetches.delete(removed.url);
+    }
     this.filterSubscriptions = this.filterSubscriptions.filter((s: FilterSubscription) => s.id !== id);
     this.subFeedbackText = this.tri('Removed', '已删除', '已刪除');
-    this.applyFullModeConfigChange();
+    this.applySubscriptionChanges();
   }
 
   // ----- Subscription download + local cache -----
@@ -1687,12 +1744,12 @@ struct Index {
     return `${this.subsCacheDir()}/${subscriptionCacheName(url)}`;
   }
 
-  private writeSubCache(url: string, content: string): void {
+  private writeSubCache(url: string, content: string): boolean {
     try {
       fileIo.mkdirSync(this.subsCacheDir(), true);
     } catch (_) {
     }
-    this.writeTextFile(this.subCacheFilePath(url), content);
+    return this.writeAtomicTextFile(this.subCacheFilePath(url), content);
   }
 
   private readSubCache(url: string): string {
@@ -1775,25 +1832,32 @@ struct Index {
   // force-disabled — "enabled" means "downloaded + valid" (the user's model).
   private async downloadAndCacheSubscription(url: string, persist: boolean = false): Promise<boolean> {
     this.markSubscriptionLoading(url);
+    const seq = ++this.subFetchSeq;
+    this.subFetches.set(url, seq);
     const res: UrlFetchResult = await this.fetchUrlText(url, 2000000);
+    if (this.subFetches.get(url) !== seq) {
+      return false;
+    }
+    this.subFetches.delete(url);
     let ok: boolean = false;
     if (!res.ok) {
       this.setSubscriptionStatus(url, 'failed', 0, res.error);
     } else if (!this.looksLikeRuleList(res.text)) {
       this.setSubscriptionStatus(url, 'failed', 0,
         this.tri('Not a rule list (a web page?)', '不是规则列表（可能是网页）', '不是規則清單（可能是網頁）'));
+    } else if (!this.writeSubCache(url, res.text)) {
+      this.setSubscriptionStatus(url, 'failed', 0, this.t('saveRulesFailed'));
     } else {
-      this.writeSubCache(url, res.text);
       this.setSubscriptionStatus(url, 'ok', this.countRuleLines(res.text), '');
       ok = true;
     }
     if (persist) {
-      this.savePersistState();
+      this.applySubscriptionChanges();
     }
     return ok;
   }
 
-  // Download several lists concurrently, then persist + re-bake the running full
+  // Download several lists concurrently, then persist + update the running
   // engine once (rather than per list).
   private async downloadSubscriptions(urls: string[]): Promise<void> {
     if (urls.length === 0) {
@@ -1801,10 +1865,7 @@ struct Index {
     }
     const tasks: Promise<boolean>[] = urls.map((u: string) => this.downloadAndCacheSubscription(u, false));
     await Promise.all(tasks);
-    this.savePersistState();
-    if (this.activeRunning() && this.fullModeEnabled) {
-      this.applyFullModeConfigChange();
-    }
+    this.applySubscriptionChanges();
   }
 
   // The per-row download status label ('' = nothing to show yet).
@@ -1855,10 +1916,7 @@ struct Index {
     } catch (_) {
     }
     await Promise.all(urls.map((u: string) => this.downloadAndCacheSubscription(u, false)));
-    this.savePersistState();
-    if (this.activeRunning() && this.fullModeEnabled) {
-      this.applyFullModeConfigChange();
-    }
+    this.applySubscriptionChanges();
     let ok: number = 0;
     let bad: number = 0;
     this.filterSubscriptions.forEach((s: FilterSubscription) => {
@@ -1943,8 +2001,10 @@ struct Index {
       this.subContentError = this.tri('The list is empty.', '该列表为空。', '該清單為空。');
       return;
     }
-    if (this.looksLikeRuleList(res.text)) {
-      this.writeSubCache(url, res.text);
+    if (!this.subFetches.has(url) && this.fileByteSize(this.subCacheFilePath(url)) === 0 &&
+      this.looksLikeRuleList(res.text) && this.writeSubCache(url, res.text)) {
+      this.setSubscriptionStatus(url, 'ok', this.countRuleLines(res.text), '');
+      this.applySubscriptionChanges();
     }
     this.showSubContentBody(res.text);
   }
@@ -1988,34 +2048,17 @@ struct Index {
     const seq: number = ++this.subContentRequestSeq;
     this.subContentLoading = true;
     this.subContentError = '';
-    const res: UrlFetchResult = await this.fetchUrlText(url, 2000000);
+    const ok = await this.downloadAndCacheSubscription(url, true);
     if (seq !== this.subContentRequestSeq) {
       return;
     }
     this.subContentLoading = false;
-    if (!res.ok) {
-      this.subContentError = this.tri(`Could not refresh: ${res.error}`,
-        `刷新失败：${res.error}`, `重新整理失敗：${res.error}`);
-      this.setSubscriptionStatus(url, 'failed', 0, res.error);
-      this.savePersistState();
-      return;
-    }
-    if (res.text.trim().length === 0) {
-      this.subContentError = this.tri('The list is empty.', '该列表为空。', '該清單為空。');
-      return;
-    }
-    if (this.looksLikeRuleList(res.text)) {
-      this.writeSubCache(url, res.text);
-      this.setSubscriptionStatus(url, 'ok', this.countRuleLines(res.text), '');
+    if (ok) {
+      this.showSubContentBody(this.readSubCache(url));
     } else {
-      this.setSubscriptionStatus(url, 'failed', 0,
-        this.tri('Not a rule list (a web page?)', '不是规则列表（可能是网页）', '不是規則清單（可能是網頁）'));
+      const sub = this.filterSubscriptions.find((item: FilterSubscription) => item.url === url);
+      this.subContentError = sub?.err || this.t('saveRulesFailed');
     }
-    this.savePersistState();
-    if (this.activeRunning() && this.fullModeEnabled) {
-      this.applyFullModeConfigChange();
-    }
-    this.showSubContentBody(res.text);
   }
 
   // Open the subscription URL in the system browser — handy for lists that are a
@@ -2109,7 +2152,7 @@ struct Index {
       }
     }
     const lines: string[] = trimmed.split('\n')
-      .map((l: string) => l.trim())
+      .map((l: string) => ruleLineText(l))
       .filter((l: string) => l.length > 0 && !l.startsWith('!') && !l.startsWith('#'));
     if (lines.length === 0) {
       return false;
@@ -2728,14 +2771,17 @@ struct Index {
     if (!this.activeRunning()) {
       return;
     }
-    this.writeTextFile(this.rulesFilePath, this.rulesText);
+    if (!this.writeRuntimeRules(this.rulesText)) {
+      this.setConfigFeedback(this.t('saveRulesFailed'));
+      return;
+    }
     this.writeUpstreamFile();
     // Both DNS engines receive their IPv6 policy when the filter starts.
     if (fullMode !== this.fullModeEnabled || blockAaaa !== this.blockAaaa ||
       blockIpv6Connections !== this.blockIpv6Connections) {
       this.restartActiveFilter();
     } else {
-      this.restartFullEngineForConfig();
+      this.applySavedRules();
     }
   }
 
@@ -3042,11 +3088,7 @@ struct Index {
   }
 
   private ruleProfileLineCount(profile: RuleProfile): number {
-    const normalized: string = this.normalizeRuleContent(profile.content).trim();
-    if (normalized.length === 0) {
-      return 0;
-    }
-    return normalized.split('\n').length;
+    return countRuleLines(profile.content).total;
   }
 
   private t(key: LanguageKey, ...args: Array<string | number>): string {
@@ -3089,7 +3131,14 @@ struct Index {
   }
 
   private ruleProfileCountText(profile: RuleProfile): string {
-    let lineCount: number = this.ruleProfileLineCount(profile);
+    const counts = countRuleLines(profile.content);
+    if (!profile.enabled && !profile.builtIn) {
+      return this.t('enabledRuleProfileSummary', 0, counts.total);
+    }
+    if (counts.disabled > 0) {
+      return this.t('enabledRuleProfileSummary', counts.total - counts.disabled, counts.total);
+    }
+    let lineCount = counts.total;
     if (profile.id === CUSTOM_BLOCK_RULE_PROFILE_ID) {
       lineCount = this.customBlockRuleCountBadge;
     } else if (profile.id === CUSTOM_ALLOW_RULE_PROFILE_ID) {
@@ -3099,7 +3148,7 @@ struct Index {
   }
 
   private ruleProfileRenderKey(profile: RuleProfile): string {
-    return `${profile.id}_${profile.updatedAt}_${profile.enabled ? '1' : '0'}_${this.ruleProfileLineCount(profile)}`;
+    return `${profile.id}_${profile.updatedAt}_${profile.enabled ? '1' : '0'}_${this.ruleSaveFailures}`;
   }
 
   private ruleProfileIndex(profileId: string): number {
@@ -3151,11 +3200,7 @@ struct Index {
       return;
     }
     next.splice(to, 0, moved[0]);
-    this.ruleProfiles = next;
-    this.syncRuleCountBadges();
-    this.rulesText = this.buildMergedRulesText();
-    this.rulesDirty = true;
-    this.savePersistState();
+    this.commitRuleProfiles(next);
   }
 
   private toggleRuleProfileEnabled(profileId: string, enabled: boolean): void {
@@ -3174,11 +3219,7 @@ struct Index {
         next.push(profile);
       }
     });
-    this.ruleProfiles = next;
-    this.syncRuleCountBadges();
-    this.rulesText = this.buildMergedRulesText();
-    this.rulesDirty = true;
-    this.savePersistState();
+    this.commitRuleProfiles(next);
   }
 
   private openRuleEditor(profileId: string): void {
@@ -3189,6 +3230,7 @@ struct Index {
     this.editingRuleProfileId = profileId;
     this.editingRuleNameText = profile.name;
     this.closeRuleComposer();
+    this.ruleSearch = '';
     this.ruleEditorTextMode = false;
     this.setRuleEditorDraft(profile.content);
     this.showRuleEditorSheet = true;
@@ -3199,6 +3241,7 @@ struct Index {
     this.editingRuleProfileId = '';
     this.editingRuleNameText = '';
     this.closeRuleComposer();
+    this.ruleSearch = '';
     this.ruleEditorTextMode = false;
     this.setRuleEditorDraft('');
   }
@@ -3229,6 +3272,59 @@ struct Index {
     }
   }
 
+  private disabledRuleColor(): string {
+    return this.isDarkModeActive() ? '#FF9696' : '#BC2835';
+  }
+
+  private ruleTextStyle(disabled: boolean): RichEditorTextStyle {
+    return { fontSize: 14, fontFamily: 'monospace',
+      fontColor: disabled ? this.disabledRuleColor() : this.primaryTextColor() };
+  }
+
+  // Color logical lines so wrapping never separates a marker from its rule.
+  // On edits update only affected spans, leaving selection and undo intact.
+  private styleRuleText(text: string, range?: TextRange): void {
+    const from = range?.start ?? 0;
+    const start = from > 0 ? text.lastIndexOf('\n', from - 1) + 1 : 0;
+    const nextBreak = text.indexOf('\n', range?.end ?? text.length);
+    const end = nextBreak < 0 ? text.length : nextBreak;
+    let offset = start;
+    for (const line of text.slice(start, end).split('\n')) {
+      const disabled = ruleLineText(line) !== line.trim();
+      if (line.length && (disabled || range !== undefined)) {
+        this.ruleTextController.updateSpanStyle({
+          start: offset, end: offset + line.length, textStyle: this.ruleTextStyle(disabled)
+        });
+      }
+      offset += line.length + 1;
+    }
+  }
+
+  private initRuleTextEditor(): void {
+    const style = this.ruleTextStyle(false);
+    this.ruleTextController.setTypingStyle(style);
+    if (this.ruleEditorDraft) {
+      this.ruleTextController.addTextSpan(this.ruleEditorDraft, { style });
+      this.styleRuleText(this.ruleEditorDraft);
+      this.ruleTextController.setCaretOffset(0);
+    }
+  }
+
+  private onRuleTextChanged(after: TextRange): void {
+    const lines: string[] = [];
+    for (const span of this.ruleTextController.getSpans()) {
+      const text = span as RichEditorTextSpanResult;
+      if (text.textStyle && typeof text.value === 'string') {
+        lines.push(text.value);
+      }
+    }
+    const content = lines.join('');
+    if (content !== this.ruleEditorDraft) {
+      this.setRuleEditorDraft(content);
+      this.styleRuleText(content, after);
+    }
+  }
+
   private selectRuleEditorMode(textMode: boolean): void {
     if (textMode === this.ruleEditorTextMode) {
       return;
@@ -3236,19 +3332,84 @@ struct Index {
     if (!textMode) {
       this.reloadRuleEditorLines();
     }
+    if (textMode) {
+      this.ruleSearch = '';
+    }
     this.ruleEditorTextMode = textMode;
   }
 
   private reloadRuleEditorLines(): void {
-    this.ruleEditorLines.reload(this.ruleEditorDraft);
+    this.ruleEditorLines.reload(this.ruleEditorDraft, this.ruleSearch);
+    this.ruleEditorDisabledCount = this.ruleEditorLines.disabledCount();
+    this.ruleEditorTotal = this.ruleEditorLines.ruleCount();
     this.ruleEditorLineCount = this.ruleEditorLines.totalCount();
     this.ruleEditorCommentCount = this.ruleEditorLines.commentCount();
+  }
+
+  private toggleImportedRule(item: RuleLineItem, enabled: boolean): void {
+    if (this.builtInRuleEditorActive() || item.comment || enabled === !item.disabled) {
+      return;
+    }
+    const lines = this.ruleEditorDraft.split('\n');
+    const original = lines[item.index];
+    if (original === undefined || ruleLineText(original) !== item.line) {
+      return;
+    }
+    lines[item.index] = setRuleLineEnabled(original, enabled);
+    this.setRuleEditorDraft(lines.join('\n'));
+  }
+
+  private dragImportedRule(from: number, to: number): void {
+    const draft = this.ruleEditorLines.moveVisibleRule(from, to);
+    if (draft !== undefined) {
+      this.setRuleEditorDraft(draft);
+    } else {
+      this.reloadRuleEditorLines();
+    }
+  }
+
+  private moveImportedRuleToEdge(item: RuleLineItem, first: boolean): void {
+    const target = this.ruleEditorLines.edgeIndex(first);
+    const draft = this.ruleEditorLines.moveRule(item.index, target);
+    if (draft !== undefined) {
+      this.setRuleEditorDraft(draft);
+      const position = this.ruleEditorLines.visiblePosition(target);
+      if (position >= 0) {
+        this.ruleEditorScroller.scrollToIndex(position, false, first ? ScrollAlign.START : ScrollAlign.END);
+      }
+    }
+  }
+
+  private ruleLineMenu(item: RuleLineItem): MenuElement[] {
+    const actions: MenuElement[] = [{ value: this.t('editRule'), action: () => this.openRuleComposer(item) }];
+    if (!item.comment && !this.builtInRuleEditorActive()) {
+      if (item.index !== this.ruleEditorLines.edgeIndex(true)) {
+        actions.push({ value: this.tri('Move to top', '移到最前', '移到最前'),
+          action: () => this.moveImportedRuleToEdge(item, true) });
+      }
+      if (item.index !== this.ruleEditorLines.edgeIndex(false)) {
+        actions.push({ value: this.tri('Move to bottom', '移到最后', '移到最後'),
+          action: () => this.moveImportedRuleToEdge(item, false) });
+      }
+    }
+    actions.push({ value: this.t('deleteRule'), action: () => this.confirmDeleteRuleLine(item.index) });
+    return actions;
+  }
+
+  private editorRuleSummary(): string {
+    if (this.ruleSearch.trim()) {
+      return this.tri(`${this.ruleEditorLineCount} matches`, `找到 ${this.ruleEditorLineCount} 条`, `找到 ${this.ruleEditorLineCount} 條`);
+    }
+    if (this.ruleEditorDisabledCount > 0) {
+      return this.t('enabledRuleProfileSummary', this.ruleEditorTotal - this.ruleEditorDisabledCount, this.ruleEditorTotal);
+    }
+    return this.ruleEditorCommentCount > 0 ? this.t('ruleListWithComments', this.ruleEditorTotal, this.ruleEditorCommentCount) :
+      this.t('ruleListTitle', this.ruleEditorTotal);
   }
 
   private openRuleComposer(item?: RuleLineItem): void {
     this.editingRuleLineIndex = item?.index ?? -1;
     this.ruleComposerRawText = item?.line ?? '';
-    this.ruleComposerShowImageCondition = false;
     this.loadVisualRule(this.ruleComposerRawText);
     this.ruleComposerError = '';
     this.ruleComposerRaw = false;
@@ -3284,7 +3445,6 @@ struct Index {
     this.ruleComposerQueryType = rule.queryType;
     this.ruleComposerImageOnly = rule.imageOnly;
     this.ruleComposerImportant = rule.important;
-    this.ruleComposerShowImageCondition = this.ruleComposerShowImageCondition || rule.imageOnly;
   }
 
   private visualRulePreview(): string {
@@ -3313,7 +3473,7 @@ struct Index {
       target = this.t('rulePreviewPatternTarget', domain, domain.replace(/\*/g, 'x'));
     } else {
       target = scope === 'exact' ? this.t('ruleDomainOnlyPreview', domain) :
-        this.t(scope === 'wildcard' && this.fullModeEnabled ? 'ruleSubdomainsOnlyPreview' : 'ruleDomainAndSubdomains',
+        this.t(scope === 'wildcard' ? 'ruleSubdomainsOnlyPreview' : 'ruleDomainAndSubdomains',
           domain, `www.${domain}`);
     }
     const queries: string = this.t(type === 'A' ? 'rulePreviewIpv4Queries' :
@@ -3328,13 +3488,10 @@ struct Index {
     const suffix: string = template.suffix;
     if (!prefix.startsWith('|') && !prefix.startsWith('@@|')) {
       const blockingAddress: boolean = ['0.0.0.0', '127.0.0.1', '::', '::1'].includes(prefix);
-      if (this.fullModeEnabled && prefix.length > 0 && !blockingAddress) {
+      if (prefix.length > 0 && !blockingAddress) {
         return this.t('rulePreviewHostsAddress', domain, prefix);
       }
-      if (!this.fullModeEnabled && ((prefix.length > 0 && !blockingAddress) || suffix.trim().startsWith('#'))) {
-        return this.t('rulePreviewNeedsFullEngine');
-      }
-      return this.describeDomainFilter(domain, false, this.fullModeEnabled ? 'exact' : 'domainAndSubdomains', 'all');
+      return this.describeDomainFilter(domain, false, 'exact', 'all');
     }
 
     const parts: RegExpExecArray | null = /^([\^|]?)(?:\$(.*))?$/.exec(suffix);
@@ -3342,7 +3499,7 @@ struct Index {
     const wildcard: boolean = prefix.endsWith('*.');
     const subdomains: boolean = (wildcard ? prefix.slice(0, -2) : prefix).endsWith('||');
     const anchor: string = parts?.[1] ?? '';
-    if ((subdomains && anchor === '|') || (this.fullModeEnabled && !subdomains && anchor === '') ||
+    if ((subdomains && anchor === '|') || (!subdomains && anchor === '') ||
       (wildcard && (!subdomains || anchor !== '^')) ||
       (modifiers.includes('dnstype=a') && modifiers.includes('dnstype=aaaa')) ||
       modifiers.some((name: string) => name !== 'important' && name !== 'dnstype=a' && name !== 'dnstype=aaaa')) {
@@ -3357,20 +3514,17 @@ struct Index {
   private visualRuleEffect(): string {
     const template: RuleEditTemplate | undefined = this.ruleComposerTemplate;
     if (template === undefined) {
-      if (this.ruleComposerImageOnly && this.fullModeEnabled) {
-        return this.t('rulePreviewImageFull');
+      if (this.ruleComposerImageOnly) {
+        return this.ruleComposerQueryType === 'all' ? this.t('rulePreviewImage') :
+          this.tri('Select All for image rules.', '图片规则需将查询类型选为全部。', '圖片規則需將查詢類型選為全部。');
       }
-      const explanation: string = this.describeDomainFilter(this.ruleComposerHost(), this.ruleComposerAllow,
+      return this.describeDomainFilter(this.ruleComposerHost(), this.ruleComposerAllow,
         this.ruleComposerScope, this.ruleComposerQueryType, this.ruleComposerImportant);
-      return this.ruleComposerImageOnly ? `${this.t('rulePreviewImageLite')}\n${explanation}` : explanation;
     }
     switch (template.field) {
       case 'domain': return this.describeExistingDomainRule(normalizeRuleDomain(this.ruleComposerFieldText), template);
       case 'comment': return this.t('rulePreviewComment');
       case 'pattern':
-        if (!this.fullModeEnabled) {
-          return this.t('rulePreviewNeedsFullEngine');
-        }
         if (template.suffix === '/') {
           return this.t(template.prefix.startsWith('@@') ? 'rulePreviewRegexAllow' : 'rulePreviewRegexBlock');
         }
@@ -3426,7 +3580,8 @@ struct Index {
         this.ruleComposerError = this.t('ruleSingleLineOnly');
         return;
       }
-      const original: string = lines[index].trim();
+      const original = ruleLineText(lines[index]);
+      const disabled = original !== lines[index].trim();
       const visual: VisualDnsRule | undefined = this.ruleComposerRaw || this.ruleComposerTemplate !== undefined
         ? undefined : parseVisualDnsRule(original);
       if (pending[0] === original || (visual !== undefined &&
@@ -3435,11 +3590,12 @@ struct Index {
         this.closeRuleComposer();
         return;
       }
-      if (existing.has(pending[0])) {
+      const replacement = setRuleLineEnabled(pending[0], !disabled);
+      if (existing.has(replacement)) {
         this.ruleComposerError = this.t('ruleAlreadyExists', pending[0]);
         return;
       }
-      lines[index] = pending[0];
+      lines[index] = replacement;
       this.setRuleEditorDraft(lines.join('\n'));
     } else {
       const additions: string[] = [];
@@ -3454,6 +3610,7 @@ struct Index {
         return;
       }
       const separator: string = this.ruleEditorDraft && !this.ruleEditorDraft.endsWith('\n') ? '\n' : '';
+      this.ruleSearch = '';
       this.setRuleEditorDraft(this.ruleEditorDraft + separator + additions.join('\n'));
     }
     this.closeRuleComposer();
@@ -3464,7 +3621,7 @@ struct Index {
     if (lineIndex < 0 || lineIndex >= lines.length) {
       return;
     }
-    const lineText: string = lines[lineIndex];
+    const lineText = ruleLineText(lines[lineIndex]);
     this.getUIContext().showAlertDialog({
       message: `${this.t('confirmDeleteRuleLine')}\n${lineText}`,
       buttons: [
@@ -3507,8 +3664,6 @@ struct Index {
             if (this.showRuleEditorSheet && this.editingRuleProfileId === CUSTOM_BLOCK_RULE_PROFILE_ID) {
               this.setRuleEditorDraft('');
               this.applyRuleEditorChanges();
-              this.saveRules();
-              this.restartFullEngineForConfig();
             }
           }
         }
@@ -4009,17 +4164,27 @@ struct Index {
     }
     const allowRule: string = this.buildRuleLineForDomain(normalizedDomain, true);
     const blockRule: string = this.buildRuleLineForDomain(normalizedDomain, false);
-    let hasBlockRule: boolean = false;
-    for (const profile of this.normalizeRuleProfiles(this.ruleProfiles)) {
-      const lines: string[] = this.ruleProfileLines(profile.content);
-      if (lines.includes(allowRule)) {
-        return 'allow';
+    let imported: QuickRuleState = 'none';
+    let custom: QuickRuleState = 'none';
+    for (const profile of this.ruleProfiles) {
+      if (!profile.enabled) {
+        continue;
       }
-      if (lines.includes(blockRule)) {
-        hasBlockRule = true;
+      const lines = this.ruleProfileLines(profile.content);
+      if (profile.builtIn) {
+        if (lines.includes(allowRule)) {
+          return 'allow';
+        }
+        if (lines.includes(blockRule)) {
+          custom = 'block';
+        }
+      } else if (lines.includes(allowRule)) {
+        imported = 'allow';
+      } else if (imported === 'none' && lines.includes(blockRule)) {
+        imported = 'block';
       }
     }
-    return hasBlockRule ? 'block' : 'none';
+    return custom === 'none' ? imported : custom;
   }
 
   private updateRuleProfileContent(profile: RuleProfile, nextLines: string[], originalLines: string[]): RuleProfile {
@@ -4078,14 +4243,12 @@ struct Index {
       }
       return this.updateRuleProfileContent(profile, nextLines, originalLines);
     });
-    this.ruleProfiles = nextProfiles;
-    this.syncRuleCountBadges();
-    this.rulesText = this.buildMergedRulesText();
-    this.rulesDirty = true;
     this.currentTab = 1;
+    if (!this.commitRuleProfiles(nextProfiles)) {
+      return;
+    }
     this.showDnsSheet = false;
     this.showDomainSheet = false;
-    this.savePersistState();
     this.setConfigFeedback(targetExistsBefore && !oppositeExistsBefore
       ? this.t('ruleAlreadyExists', normalizedDomain)
       : this.t('ruleAddedNeedsRestart', normalizedDomain));
@@ -4153,12 +4316,16 @@ struct Index {
     if (!changed) {
       return;
     }
-    this.ruleProfiles = next;
-    this.syncRuleCountBadges();
-    this.rulesText = this.buildMergedRulesText();
-    this.rulesDirty = true;
-    this.savePersistState();
-    this.closeRuleEditor();
+    if (this.commitRuleProfiles(next)) {
+      this.closeRuleEditor();
+      if (this.rulesDirty) {
+        return;
+      }
+      try {
+        this.ensurePromptAction()?.showToast({ message: this.t('rulesSavedSuccess') });
+      } catch (_) {
+      }
+    }
   }
 
   private confirmDeleteRuleProfile(profileId: string): void {
@@ -4185,11 +4352,9 @@ struct Index {
           value: this.t('confirm'),
           action: () => {
             try {
-              this.ruleProfiles = this.ruleProfiles.filter((item: RuleProfile) => item.id !== profileId);
-              this.syncRuleCountBadges();
-              this.rulesText = this.buildMergedRulesText();
-              this.rulesDirty = true;
-              this.savePersistState();
+              if (!this.commitRuleProfiles(this.ruleProfiles.filter((item: RuleProfile) => item.id !== profileId))) {
+                return;
+              }
               if (this.editingRuleProfileId === profileId) {
                 this.closeRuleEditor();
               }
@@ -4276,6 +4441,10 @@ struct Index {
         return this.t('sourceCache');
       case 'blocked':
         return this.t('sourceBlocked');
+      case 'response':
+        return this.tri('Blocked by response', '响应拦截', '回應攔截');
+      case 'response-cache':
+        return this.tri('Cached response block', '响应拦截（缓存）', '回應攔截（快取）');
       case 'upstream':
       default:
         return this.t('sourceUpstream');
@@ -4335,9 +4504,9 @@ struct Index {
         stats.allowed += 1;
       }
       const source: string = (item.source ?? '').trim().toLowerCase();
-      if (source === 'cache') {
+      if (source === 'cache' || source === 'response-cache') {
         stats.cacheHits += 1;
-      } else if (source === 'upstream') {
+      } else if (source === 'upstream' || source === 'response') {
         stats.upstreamQueries += 1;
       }
       stats.lastAction = item.action.trim().toLowerCase();
@@ -4675,7 +4844,7 @@ struct Index {
   }
 
   private async exportRulesFile(): Promise<void> {
-    const content = this.buildMergedRulesText();
+    const content = this.buildMergedRulesText(false);
     if (content.trim().length === 0) {
       this.setConfigFeedback(this.t('importedEmpty'));
       return;
@@ -4968,7 +5137,7 @@ struct Index {
 
     const currentRules: string = this.readTextFile(this.rulesFilePath);
     if (this.isLegacyDefaultRulesText(currentRules)) {
-      this.writeTextFile(this.rulesFilePath, '');
+      this.writeAtomicTextFile(this.rulesFilePath, '');
     }
     this.rulesText = this.isLegacyDefaultRulesText(currentRules) ? '' : currentRules;
 
@@ -5432,7 +5601,7 @@ struct Index {
         if (legacyStart >= 0) {
           const userRules = this.ruleProfiles.length > 0
             ? this.buildMergedRulesText() : currentRules.slice(0, legacyStart);
-          if (!this.writeAtomicTextFile(this.rulesFilePath, userRules)) {
+          if (!this.writeRuntimeRules(userRules)) {
             this.errorText = this.t('saveRulesFailed');
             return;
           }
@@ -5501,7 +5670,7 @@ struct Index {
     const pending = `${path}.pending`;
     try {
       if (!this.writeTextFile(pending, serialized) ||
-        fileIo.statSync(pending).size !== new util.TextEncoder().encodeInto(serialized).byteLength) {
+        fileIo.statSync(pending).size !== (serialized ? new util.TextEncoder().encodeInto(serialized).byteLength : 0)) {
         return false;
       }
       fileIo.renameSync(pending, path);
@@ -5546,7 +5715,11 @@ struct Index {
     let f: fileIo.File | undefined = undefined;
     try {
       f = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(f.fd, content);
+      // TRUNC already produced the desired empty file. Some devices reject
+      // a zero-length write when the last active rule is switched off.
+      if (content.length > 0) {
+        fileIo.writeSync(f.fd, content);
+      }
       return true;
     } catch (_) {
       return false;
@@ -5683,7 +5856,7 @@ struct Index {
     this.lastAutoRestartAt = now;
     this.autoRestartAttempts += 1;
     const mode: string = this.proxyModeEnabled ? 'proxy' : 'vpn';
-    this.appendDebugLog(`==/vpn_ui/auto_restart/ mode=${mode} attempt=${this.autoRestartAttempts}`);
+    this.appendDebugLog(`==/vpn_ui/auto_restart/ mode=${mode} attempt=${this.autoRestartAttempts} phase=${this.status.phase}`);
     this.keepAliveStatusText = this.t('autoRestartAttempt', `${this.autoRestartAttempts}`);
     this.autoRestarting = true;
     const task: Promise<void> = this.proxyModeEnabled ? this.startDnsProxy(true) : this.startVpn(true);
@@ -5713,8 +5886,11 @@ struct Index {
         this.launchStatusPending = false;
         this.suppressRuntimeArtifacts = true;
         this.status = this.buildInactiveStatus();
-        if (staleRunning) {
-          this.writeTextFile(this.statusFilePath, JSON.stringify(defaultStatus()));
+        // Only the extension owns status.json. Clearing a stale read here
+        // could overwrite a fresh heartbeat arriving during foreground resume.
+        if (this.vpnDesiredRunning && !this.busy && this.lastStatusIssueStamp !== snapshot.updatedAt) {
+          this.lastStatusIssueStamp = snapshot.updatedAt;
+          this.appendDebugLog(`==/vpn_ui/status_unavailable/ missing=${missing} phase=${snapshot.phase} updated=${snapshot.updatedAt} age_ms=${now - updatedAt}`);
         }
       } else if (this.isPendingLaunchSnapshot(snapshot)) {
         // Unconfirmed pre-launch "running": don't trust it (a killed session's
@@ -6000,6 +6176,7 @@ struct Index {
       // for upstream-resolved). Map it to our source so the cache-hit stat works
       // in full mode too.
       const cached: boolean = e.Cached === true;
+      const responseBlock = blocked && !!e.OrigAnswer;
       let rule: string = '';
       const rules: AghQueryLogRule[] | undefined = e.Result?.Rules;
       if (rules !== undefined && rules.length > 0 && typeof rules[0]?.Text === 'string') {
@@ -6014,7 +6191,8 @@ struct Index {
         qtype: e.QT ?? '',
         action: blocked ? 'blocked' : 'allowed',
         rule: rule,
-        source: blocked ? 'blocked' : (cached ? 'cache' : 'upstream'),
+        source: responseBlock ? (cached ? 'response-cache' : 'response') :
+          (blocked ? 'blocked' : (cached ? 'cache' : 'upstream')),
         requestBytes: 0,
         responseBytes: respBytes,
         totalDnsBytes: respBytes,
@@ -6216,7 +6394,7 @@ struct Index {
           return;
         }
       }
-      if (!this.writeTextFile(this.rulesFilePath, this.rulesText)) {
+      if (!this.writeRuntimeRules(this.rulesText)) {
         throw new Error('Failed to write rules file');
       }
       this.writeUpstreamFile();
@@ -6280,12 +6458,10 @@ struct Index {
       this.errorText = message;
       hilog.error(DOMAIN, TAG, '==/vpn_ui/start_error/ %{public}s', message);
       this.appendDebugLog(`==/vpn_ui/start_error/ ${message}`);
-      // Don't leave a locally written "starting" status (or an open settle
-      // window) behind when the start failed.
+      // Close the settle window without overwriting extension state.
       this.lastStartRequestAt = 0;
       if (!wasRunning) {
         this.status = this.buildInactiveStatus();
-        this.writeTextFile(this.statusFilePath, JSON.stringify(defaultStatus()));
       }
     } finally {
       this.busy = false;
@@ -6476,37 +6652,60 @@ struct Index {
     this.ensureRuleProfilesInitialized();
     const importedOnly = this.ruleProfiles.filter((profile: RuleProfile) => !profile.builtIn);
     const builtIns = this.ruleProfiles.filter((profile: RuleProfile) => profile.builtIn);
-    this.ruleProfiles = importedOnly.concat(importedProfiles).concat(builtIns);
-    this.syncRuleCountBadges();
-    this.rulesText = this.buildMergedRulesText();
-    this.rulesDirty = true;
     this.currentTab = 1;
-    this.savePersistState();
-    this.errorText = '';
+    if (!this.commitRuleProfiles(importedOnly.concat(importedProfiles).concat(builtIns))) {
+      return;
+    }
     this.setConfigFeedback(this.rulesImportedMessage(importedProfiles.length));
     this.appendDebugLog(`==/vpn_ui/import_rules/ count=${importedProfiles.length}`);
   }
 
-  private saveRules(): void {
-    if (this.busy) {
-      return;
-    }
-
-    this.ensureRuleProfilesInitialized();
-    const mergedRules: string = this.buildMergedRulesText();
-    if (!this.writeTextFile(this.rulesFilePath, mergedRules)) {
+  private commitRuleProfiles(next: RuleProfile[]): boolean {
+    const previous = this.ruleProfiles;
+    this.ruleProfiles = next;
+    const merged = this.buildMergedRulesText();
+    const changed = merged !== this.rulesText || this.rulesDirty;
+    const saved = this.savePersistState(true);
+    if (!saved || (changed && !this.writeRuntimeRules(merged))) {
+      this.ruleProfiles = previous;
+      // Recreate the switch too, so a failed save cannot leave it visually flipped.
+      this.ruleSaveFailures++;
+      if (saved) {
+        this.savePersistState(true);
+      }
       this.errorText = this.t('saveRulesFailed');
-      return;
+      this.setConfigFeedback(this.errorText);
+      return false;
     }
-
-    this.rulesText = mergedRules;
+    this.configFeedbackText = '';
+    this.syncRuleCountBadges();
     this.rulesDirty = false;
+    this.rulesText = merged;
     this.errorText = '';
-    this.savePersistState();
-    hilog.info(DOMAIN, TAG, '==/vpn_ui/rules_saved/ path=%{public}s bytes=%{public}d', this.rulesFilePath,
-      this.rulesText.length);
-    this.appendDebugLog(`==/vpn_ui/rules_saved/ path=${this.rulesFilePath} bytes=${this.rulesText.length}`);
-    this.setConfigFeedback(this.status.running ? this.t('rulesSavedApplied') : this.t('rulesSavedSuccess'));
+    if (changed) {
+      this.appendDebugLog(`==/vpn_ui/rules_saved/ bytes=${merged.length}`);
+      this.applySavedRules();
+    }
+    return true;
+  }
+
+  private applySavedRules(): void {
+    if (this.fullModeEnabled) {
+      this.restartFullEngineForConfig();
+    } else if (this.proxyModeEnabled && this.dnsProxyRunning) {
+      // Only the VPN extension watches filters.txt. The in-process DNS
+      // server needs an explicit reload after a profile or line change.
+      const err: string | undefined = vpnclientbridge.reloadDnsRules(this.rulesFilePath);
+      if (err !== undefined) {
+        // Native reload retains the previous snapshot. Do not stop a working
+        // resolver if a cache file became unavailable during index construction.
+        this.appendDebugLog(`==/vpn_ui/rules_reload_error/ ${err}`);
+        this.errorText = this.tri('Reload failed. Previous rules are still active.',
+          '加载失败，仍在使用上一次的规则。', '載入失敗，仍在使用上一次的規則。');
+        this.rulesDirty = true;
+        this.setConfigFeedback(this.errorText);
+      }
+    }
   }
 
   private resetRulesToDefault(): void {
@@ -6700,13 +6899,12 @@ struct Index {
       const request: geoLocationManager.LocationRequest = {
         priority: geoLocationManager.LocationRequestPriority.LOW_POWER,
         scenario: geoLocationManager.LocationRequestScenario.UNSET,
-        timeInterval: 30,
+        timeInterval: 60,
         distanceInterval: 0,
         maxAccuracy: 0
       };
-      geoLocationManager.on('locationChange', request, (_location: geoLocationManager.Location) => {
-        this.appendDebugLog('==/vpn_ui/location_tick/');
-      });
+      // Keep the low-power request, without opening a log file on every fix.
+      geoLocationManager.on('locationChange', request, (_location: geoLocationManager.Location) => {});
       this.locationListening = true;
       this.appendDebugLog('==/vpn_ui/location_keepalive_started/');
     } catch (err) {
@@ -7026,14 +7224,11 @@ struct Index {
       // The proxy app funnels every query through the single 127.0.0.1 source, so
       // AdGuardHome's per-client rate limit would otherwise throttle the device.
       '  ratelimit: 0',
-      // Flush each querylog entry to data/querylog.json immediately (default
-      // size_memory=1000 buffers in RAM, leaving the file — which the app's DNS
-      // list ingests — stale while the web panel looks live). 24h rotation keeps
-      // the shared file small; the app copies rows into its own DB anyway.
+      // Embedded AGH flushes after 500 ms or half a ring, and again on shutdown.
       'querylog:',
       '  enabled: true',
       '  file_enabled: true',
-      '  size_memory: 1',
+      '  size_memory: 1024',
       '  interval: 24h',
       // The app keeps its own persistent counters; AGH's statistics module
       // would redundantly maintain stats.db on disk (web panel dashboard
@@ -7115,7 +7310,9 @@ struct Index {
     this.busy = true;
     this.errorText = '';
     try {
-      this.writeTextFile(this.rulesFilePath, this.rulesText);
+      if (!this.writeRuntimeRules(this.rulesText)) {
+        throw new Error(this.t('saveRulesFailed'));
+      }
       this.writeUpstreamFile();
       // Auto mode (proxy runs in-process, so resolve the system/router DNS here);
       // otherwise the manual list. Full mode reads this via buildAghProxyYaml below.
@@ -7553,7 +7750,8 @@ struct Index {
         return this.status.note;
       }
     }
-    return this.t('stoppedHint');
+    return this.proxyModeEnabled ? this.tri('Start the server, then use an address below in your proxy app.',
+      '启动后，在代理软件中将 DNS 上游设为下方地址。', '啟動後，在代理軟體中將 DNS 上游設為下方位址。') : this.t('stoppedHint');
   }
 
   private buildInactiveStatus(): StatusSnapshot {
@@ -7578,6 +7776,13 @@ struct Index {
       case 'Preparing DNS filter runtime.':
         localizedNote = this.t('startingStatus');
         break;
+      case 'Reconfiguring the VPN for the current network.':
+        localizedNote = this.tri('Updating VPN for this network…', '正在为当前网络更新 VPN…', '正在為目前網路更新 VPN…');
+        break;
+      case 'The app tunnel stopped unexpectedly.':
+        localizedNote = this.tri('The app tunnel stopped unexpectedly.', '应用隧道意外停止。', '應用程式通道意外停止。');
+        break;
+      case 'Creating VPN and preparing the local filter engine.':
       case 'Creating DNS-only VPN and preparing the local filter engine.':
         localizedNote = this.t('creatingVpnNote');
         break;
@@ -8107,7 +8312,6 @@ struct Index {
       .alignItems(HorizontalAlign.Start)
 
       Toggle({ type: ToggleType.Switch, isOn: s.enabled })
-        .enabled(this.fullModeEnabled)
         .selectedColor(this.actionTone())
         .onChange((value: boolean) => {
           this.toggleFilterSubscription(s.id, value);
@@ -10332,7 +10536,8 @@ struct Index {
               .fontWeight(FontWeight.Bold)
               .fontColor(this.primaryTextColor())
             Text(this.activeRunning()
-              ? this.t('runningHint')
+              ? (this.proxyModeEnabled ? this.tri('Filtering DNS queries sent to the addresses below.',
+                '正在过滤发往下方地址的 DNS 请求。', '正在過濾發往下方位址的 DNS 請求。') : this.t('runningHint'))
               : (this.homeStarting() ? this.homeStartingHint() : this.homeStoppedHint()))
               .fontSize(13)
               .lineHeight(19)
@@ -10474,42 +10679,35 @@ struct Index {
   @Builder
   private SubscriptionImportForm() {
     Column({ space: 9 }) {
-      if (this.fullModeEnabled) {
-        TextInput({ text: this.subAddNameInput,
-          placeholder: this.tri('Custom name (optional)', '备注名称（可选）', '備註名稱（可選）') })
-          .width('100%')
+      TextInput({ text: this.subAddNameInput,
+        placeholder: this.tri('Custom name (optional)', '备注名称（可选）', '備註名稱（可選）') })
+        .width('100%')
+        .height(42)
+        .fontSize(14)
+        .maxLength(100)
+        .backgroundColor(this.softPanelTone())
+        .borderRadius(10)
+        .onChange((value: string) => { this.subAddNameInput = value; })
+      Row({ space: 8 }) {
+        TextInput({ text: this.subAddUrlInput, placeholder: 'https://example.com/list.txt' })
+          .layoutWeight(1)
           .height(42)
           .fontSize(14)
-          .maxLength(100)
           .backgroundColor(this.softPanelTone())
           .borderRadius(10)
-          .onChange((value: string) => { this.subAddNameInput = value; })
-        Row({ space: 8 }) {
-          TextInput({ text: this.subAddUrlInput, placeholder: 'https://example.com/list.txt' })
-            .layoutWeight(1)
-            .height(42)
-            .fontSize(14)
-            .backgroundColor(this.softPanelTone())
-            .borderRadius(10)
-            .onChange((value: string) => { this.subAddUrlInput = value; })
-          Button(this.tri('Import', '导入', '匯入'))
-            .height(42)
-            .backgroundColor(this.actionTone())
-            .fontColor(Color.White)
-            .borderRadius(10)
-            .onClick(() => {
-              this.addFilterSubscription(this.subAddNameInput, this.subAddUrlInput);
-            })
-        }
-        .width('100%')
-        if (this.subFeedbackText.length > 0) {
-          Text(this.subFeedbackText).fontSize(12).fontColor(this.selectedChipTextTone()).width('100%')
-        }
-      } else {
-        Text(this.tri('Online subscriptions require the full engine.', '在线订阅需要完整引擎。', '線上訂閱需要完整引擎。'))
-          .fontSize(13)
-          .fontColor(this.secondaryTextColor())
-          .width('100%')
+          .onChange((value: string) => { this.subAddUrlInput = value; })
+        Button(this.tri('Import', '导入', '匯入'))
+          .height(42)
+          .backgroundColor(this.actionTone())
+          .fontColor(Color.White)
+          .borderRadius(10)
+          .onClick(() => {
+            this.addFilterSubscription(this.subAddNameInput, this.subAddUrlInput);
+          })
+      }
+      .width('100%')
+      if (this.subFeedbackText.length > 0) {
+        Text(this.subFeedbackText).fontSize(12).fontColor(this.selectedChipTextTone()).width('100%')
       }
     }
     .width('100%')
@@ -10601,9 +10799,12 @@ struct Index {
   }
 
   @Builder
-  private RuleProfileGrid(profiles: RuleProfile[]) {
+  private RuleProfileGrid(builtIn: boolean) {
     GridRow(CONFIG_GRID) {
-      ForEach(profiles, (profile: RuleProfile) => {
+      ForEach(builtIn ?
+        this.ruleProfiles.filter((profile: RuleProfile) => profile.id === CUSTOM_ALLOW_RULE_PROFILE_ID)
+          .concat(this.ruleProfiles.filter((profile: RuleProfile) => profile.id === CUSTOM_BLOCK_RULE_PROFILE_ID)) :
+        this.ruleProfiles.filter((profile: RuleProfile) => !profile.builtIn), (profile: RuleProfile) => {
         GridCol() {
           this.RuleProfileCard(profile)
         }
@@ -10617,16 +10818,19 @@ struct Index {
     if (this.ruleProfiles.some((profile: RuleProfile) => profile.builtIn)) {
       Column({ space: 8 }) {
         this.ConfigSectionTitle(this.tri('Built-in rules', '内置规则', '內建規則'))
-        this.RuleProfileGrid(this.ruleProfiles.filter((profile: RuleProfile) => profile.builtIn))
+        Text(this.t('rulePreviewPriorityAllow'))
+          .fontSize(12)
+          .fontColor(this.secondaryTextColor())
+        this.RuleProfileGrid(true)
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
     }
 
     Column({ space: 8 }) {
-      this.ConfigSectionTitle(this.tri('Imported rules', '导入的规则', '匯入的規則'))
+      this.ConfigSectionTitle(this.t('importedRules'))
       if (this.ruleProfiles.some((profile: RuleProfile) => !profile.builtIn)) {
-        this.RuleProfileGrid(this.ruleProfiles.filter((profile: RuleProfile) => !profile.builtIn))
+        this.RuleProfileGrid(false)
       } else {
         Row({ space: 8 }) {
           this.MeLinkIcon($r('sys.symbol.doc_text'))
@@ -12376,7 +12580,8 @@ struct Index {
         .backgroundColor(this.selectedChipSurfaceTone())
       }
       Column({ space: 3 }) {
-        Text(this.ruleComposerOpen ? this.editingRuleNameText : this.t('rulesEditor'))
+        Text(this.ruleComposerOpen ? this.editingRuleNameText :
+          (this.ruleEditorTextMode || this.builtInRuleEditorActive() ? this.t('rulesEditor') : this.editorRuleSummary()))
           .fontSize(12)
           .fontColor(this.secondaryTextColor())
           .maxLines(1)
@@ -12477,7 +12682,7 @@ struct Index {
   private RuleVisualOptions() {
     Column({ space: 9 }) {
       if (this.ruleComposerTemplate === undefined) {
-        if (this.ruleComposerShowImageCondition) {
+        if (!this.builtInRuleEditorActive() || this.ruleComposerImageOnly) {
           this.RuleImageConditionOptions()
         }
         Row({ space: 12 }) {
@@ -12547,6 +12752,7 @@ struct Index {
         })
         this.RuleEditorChoice(this.t('ruleImagesOnly'), () => this.ruleComposerImageOnly, () => {
           this.ruleComposerImageOnly = true;
+          this.ruleComposerQueryType = 'all';
           this.ruleComposerError = '';
         })
       }
@@ -12611,23 +12817,25 @@ struct Index {
       .padding(4)
       .backgroundColor(this.softPanelTone())
       .borderRadius(13)
-      Text(this.t('ruleQueryType'))
-        .fontSize(14)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.primaryTextColor())
-        .margin({ top: 4 })
-      Row({ space: 4 }) {
-        ForEach(['all', 'A', 'AAAA'] as RuleQueryType[], (type: RuleQueryType) => {
-          this.RuleEditorChoice(this.ruleQueryTypeLabel(type), () => this.ruleComposerQueryType === type, () => {
-            this.ruleComposerQueryType = type;
-            this.ruleComposerError = '';
-          })
-        }, (type: RuleQueryType) => type)
+      if (!this.ruleComposerImageOnly || this.ruleComposerQueryType !== 'all') {
+        Text(this.t('ruleQueryType'))
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.primaryTextColor())
+          .margin({ top: 4 })
+        Row({ space: 4 }) {
+          ForEach(['all', 'A', 'AAAA'] as RuleQueryType[], (type: RuleQueryType) => {
+            this.RuleEditorChoice(this.ruleQueryTypeLabel(type), () => this.ruleComposerQueryType === type, () => {
+              this.ruleComposerQueryType = type;
+              this.ruleComposerError = '';
+            })
+          }, (type: RuleQueryType) => type)
+        }
+        .width('100%')
+        .padding(4)
+        .backgroundColor(this.softPanelTone())
+        .borderRadius(13)
       }
-      .width('100%')
-      .padding(4)
-      .backgroundColor(this.softPanelTone())
-      .borderRadius(13)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -12726,60 +12934,67 @@ struct Index {
 
   @Builder
   private RuleEditorListItem(item: RuleLineItem) {
-    Row({ space: 8 }) {
+    Row({ space: 6 }) {
       Column({ space: 4 }) {
         if (item.comment) {
-          Text(this.t('ruleCommentLabel'))
-            .fontSize(12)
+          Text(item.line.replace(/^[!#\s=]+|[\s=]+$/g, '') || this.t('ruleCommentLabel'))
+            .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.secondaryTextColor())
-            .backgroundColor(this.softPanelTone())
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .borderRadius(5)
-        } else if (item.domain.length > 0) {
-          Text(item.domain)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        } else {
+          Text(item.domain || item.line)
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.primaryTextColor())
-            .maxLines(1)
+            .fontColor(item.disabled ? this.disabledRuleColor() : this.primaryTextColor())
+            .maxLines(item.domain ? 1 : 2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 6 }) {
+            if (item.disabled || item.domain) {
+              Text(this.t(item.disabled ? 'disabled' : (item.line.startsWith('@@') ? 'addAllowRuleAction' : 'addBlockRuleAction')))
+                .fontSize(12)
+                .fontColor(item.disabled ? this.disabledRuleColor() :
+                  (item.line.startsWith('@@') ? this.accentGreenTone() : this.secondaryTextColor()))
+            }
+            if (item.domain) {
+              Text(item.line)
+                .fontSize(12)
+                .fontFamily('monospace')
+                .fontColor(this.secondaryTextColor())
+                .maxLines(1)
+                .layoutWeight(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .width('100%')
         }
-        Text(item.line)
-          .fontSize(13)
-          .fontFamily('monospace')
-          .fontColor(item.comment || item.domain.length > 0 ? this.secondaryTextColor() : this.primaryTextColor())
-          .maxLines(item.domain.length > 0 ? 1 : 2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
       .onClick(() => this.openRuleComposer(item))
 
-      Button(this.t('editRule'), { type: ButtonType.Normal })
-        .height(40)
-        .padding({ left: 11, right: 11 })
-        .fontSize(13)
-        .fontColor(this.selectedChipTextTone())
-        .backgroundColor(this.selectedChipSurfaceTone())
-        .borderRadius(10)
-        .onClick(() => this.openRuleComposer(item))
-      Button() {
-        SymbolGlyph($r('sys.symbol.trash'))
-          .fontSize(16)
-          .fontColor([this.isDarkModeActive() ? '#FFABAB' : '#A52C23'])
+      if (!item.comment && !this.builtInRuleEditorActive()) {
+        Toggle({ type: ToggleType.Switch, isOn: !item.disabled })
+          .selectedColor(this.actionTone())
+          .accessibilityText(item.line)
+          .onChange((enabled: boolean) => this.toggleImportedRule(item, enabled))
       }
-      .width(40)
-      .height(40)
-      .padding(0)
-      .backgroundColor(Color.Transparent)
-      .borderRadius(10)
-      .accessibilityText(this.t('deleteRule'))
-      .onClick(() => this.confirmDeleteRuleLine(item.index))
+      Button('···', { type: ButtonType.Normal })
+        .width(40)
+        .height(40)
+        .padding(0)
+        .fontSize(20)
+        .fontColor(this.secondaryTextColor())
+        .backgroundColor(Color.Transparent)
+        .borderRadius(10)
+        .accessibilityText(this.t('ruleMoreActions') + ' ' + item.line)
+        .bindMenu(this.ruleLineMenu(item))
     }
     .width('100%')
-    .padding({ left: 13, right: 6, top: 9, bottom: 9 })
-    .backgroundColor(this.cardSurfaceTone())
-    .border({ width: 1, color: this.cardBorderTone() })
+    .padding({ left: 13, right: 6, top: item.comment ? 0 : 9, bottom: item.comment ? 0 : 9 })
+    .backgroundColor(item.comment ? Color.Transparent : this.cardSurfaceTone())
+    .border({ width: item.comment ? 0 : 1, color: this.cardBorderTone() })
     .borderRadius(14)
   }
 
@@ -12800,13 +13015,26 @@ struct Index {
   @Builder
   private RuleEditorToolbar() {
     Row({ space: 10 }) {
-      Text(this.ruleEditorCommentCount > 0 ? this.t('ruleListWithComments',
-        this.ruleEditorLineCount - this.ruleEditorCommentCount, this.ruleEditorCommentCount) :
-        this.t('ruleListTitle', this.ruleEditorLineCount))
-        .fontSize(14)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.secondaryTextColor())
-        .layoutWeight(1)
+      if (!this.builtInRuleEditorActive() && !this.ruleEditorTextMode) {
+        Search({ value: this.ruleSearch, placeholder: this.tri('Search · Hold to sort',
+          '搜索 · 长按拖动排序', '搜尋 · 長按拖動排序') })
+          .height(42)
+          .layoutWeight(1)
+          .backgroundColor(this.cardSurfaceTone())
+          .fontColor(this.primaryTextColor())
+          .placeholderColor(this.secondaryTextColor())
+          .borderRadius(12)
+          .onChange((value: string) => {
+            this.ruleSearch = value;
+            this.reloadRuleEditorLines();
+          })
+      } else {
+        Text(this.ruleEditorTextMode ? '' : this.editorRuleSummary())
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.secondaryTextColor())
+          .layoutWeight(1)
+      }
       if (this.useWideRuleEditor()) {
         if (this.ruleEditorCanRemoveAll()) {
           this.RuleEditorSecondaryAction('removeAllRuleLines', this.isDarkModeActive() ? '#FFABAB' : '#A52C23',
@@ -12840,19 +13068,23 @@ struct Index {
   @Builder
   private RuleEditorList() {
     if (this.ruleEditorLineCount > 0) {
-      List({ space: 8 }) {
+      List({ space: 8, scroller: this.ruleEditorScroller }) {
         LazyForEach(this.ruleEditorLines, (item: RuleLineItem) => {
           ListItem() {
             this.RuleEditorListItem(item)
           }
-        }, (item: RuleLineItem) => `${item.index}_${item.line}`)
+        }, (item: RuleLineItem) => `${item.index}_${item.disabled}_${item.line}_` +
+          `${item.index === this.ruleEditorLines.edgeIndex(true)}_${item.index === this.ruleEditorLines.edgeIndex(false)}`)
+        .onMove(this.builtInRuleEditorActive() || this.ruleEditorTotal < 2 ? undefined :
+          (from: number, to: number) => this.dragImportedRule(from, to))
       }
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
     } else {
       Column() {
-        Text(this.t('noCustomRulesHint'))
+        Text(this.ruleSearch.trim() ? this.tri('No matching rules', '没有匹配的规则', '沒有符合的規則') :
+          this.t('noCustomRulesHint'))
           .fontSize(14)
           .fontColor(this.secondaryTextColor())
           .textAlign(TextAlign.Center)
@@ -12928,16 +13160,16 @@ struct Index {
       } else if (!this.ruleEditorTextMode) {
         this.RuleEditorList()
       } else {
-        TextArea({ text: this.ruleEditorDraft, placeholder: this.t('writeRulesHere') })
+        RichEditor({ controller: this.ruleTextController })
+          .placeholder(this.t('writeRulesHere'))
           .width('100%')
           .layoutWeight(1)
-          .fontSize(14)
-          .fontFamily('monospace')
           .backgroundColor(this.cardSurfaceTone())
           .border({ width: 1, color: this.cardBorderTone() })
           .borderRadius(14)
           .padding(12)
-          .onChange((value: string) => this.setRuleEditorDraft(value))
+          .onReady(() => this.initRuleTextEditor())
+          .onDidChange((_before: TextRange, after: TextRange) => this.onRuleTextChanged(after))
       }
       if (!this.useWideRuleEditor()) {
         this.RuleEditorApplyButton(false)

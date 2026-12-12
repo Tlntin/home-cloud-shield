@@ -1,1 +1,2 @@
 native/adguardhome-ohos-lib/scripts/*.sh text eol=lf
+native/adguardhome-ohos-lib/ohos/embed/*.patch text eol=lf

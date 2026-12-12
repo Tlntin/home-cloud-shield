@@ -20,6 +20,22 @@ typedef struct { const char *p; ptrdiff_t n; } _GoString_;
 
 
 
+#line 5 "lite_rules.go"
+
+#include <stdint.h>
+#include <stdlib.h>
+// kind: 0 forward, 1 block, 2 local rewrite, 3 resolve alias, -1 SERVFAIL.
+// Non-null rule and wire are owned by the caller and released with free().
+typedef struct {
+    int kind;
+    char *rule;
+    void *wire;
+    int size;
+    int allowed; // An explicit exception bypasses response filtering.
+} ShieldDecision;
+
+#line 1 "cgo-generated-wrapper"
+
 #line 24 "main_ohos_c_shared.go"
 
 #include <stdlib.h>
@@ -80,6 +96,10 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+
+// An empty path disables HTTP filtering, including in DNS allowlist mode.
+//
+extern char* ShieldTunnelSetImageRules(char* path);
 extern char* ShieldTunnelValidateRules(char* rules);
 
 // ShieldTunnelStart returns the listener port and password, separated by a
@@ -87,6 +107,15 @@ extern char* ShieldTunnelValidateRules(char* rules);
 //
 extern char* ShieldTunnelStart(char* rules, char* logPath, int dnsPort, int blockIPv6);
 extern void ShieldTunnelStop();
+extern uintptr_t ShieldRulesOpen(char* path, int allowlist, char** errText);
+extern void ShieldRulesClose(uintptr_t id);
+extern ShieldDecision ShieldRulesMatch(uintptr_t id, char* name, uint16_t qtype, void* wire, int size);
+
+// ShieldRulesCheckAnswer only returns wire bytes when replacing the original
+// reply. Keep upstream flags, EDNS, TTLs and compression intact on a pass.
+//
+extern ShieldDecision ShieldRulesCheckAnswer(uintptr_t id, void* original, int size, void* response, int n);
+extern ShieldDecision ShieldFinishAlias(void* original, int size, void* target, int targetSize, void* response, int n);
 
 // AdGuardHomeVersion returns the AdGuard Home version string.
 //

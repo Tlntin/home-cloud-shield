@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <fcntl.h>
 #include <memory>
@@ -27,8 +28,7 @@
 
 #include <hilog/log.h>
 
-// Prebuilt AdGuardHome c-shared engine (full mode).  Declares the extern "C"
-// entry points AdGuardHomeVersion/Start/Stop/FreeCString.
+// Both modes share the pinned AdGuard matcher. Only full mode starts AGH.
 #include "libadguardhome_ohos.h"
 #include "full_tunnel.h"
 
@@ -77,18 +77,6 @@ void StopAdGuardHome()
 }
 
 
-struct RuleEntry {
-    bool allow = false;
-    bool important = false;
-    bool badfilter = false;
-    bool exactHost = false;
-    bool dnstypeRestricted = false;
-    bool matchTypeA = true;
-    bool matchTypeAAAA = true;
-    std::string pattern;
-    std::string original;
-};
-
 struct DnsQuestion {
     bool valid = false;
     std::string name;
@@ -118,20 +106,58 @@ struct Ipv6UdpPacketView {
 };
 
 struct MatchResult {
-    bool matched = false;
     bool blocked = false;
-    bool important = false;
-    size_t score = 0;
+    bool allowed = false;
     std::string matchedRule;
+    std::vector<uint8_t> reply;
+    std::vector<uint8_t> alias;
 };
+
+// The Go handle owns the compiled indexes. In-flight readers keep the old
+// snapshot alive across an atomic reload without holding the state lock.
+struct RuleSnapshot {
+    uintptr_t id = 0;
+    // Direct-mapped and bounded. This caches only the rule decision, never
+    // upstream answers. One snapshot has one client identity and rule set.
+    struct Slot {
+        std::string key;
+        MatchResult value;
+    };
+    mutable std::mutex mu;
+    mutable std::array<Slot, 256> slots;
+    ~RuleSnapshot()
+    {
+        if (id) {
+            ShieldRulesClose(id);
+        }
+    }
+};
+
+using Rules = std::shared_ptr<const RuleSnapshot>;
+
+Rules LoadRules(const std::string &path, bool allowlist, std::string &error)
+{
+    auto snapshot = std::make_shared<RuleSnapshot>();
+    char *message = nullptr;
+    snapshot->id = ShieldRulesOpen(const_cast<char *>(path.c_str()), allowlist, &message);
+    if (!snapshot->id) {
+        error = message ? message : "unable to initialize rule matcher";
+        free(message);
+        return nullptr;
+    }
+    return snapshot;
+}
 
 struct DnsCacheEntry {
     std::vector<uint8_t> response;
     int64_t expiresAtMs = 0;
+    bool blocked = false;
+    std::string responseRule;
 };
 
 struct StatsState {
     std::mutex mu;
+    uint64_t session = 0; // Detached server handlers may outlive stop/restart.
     bool running = false;
     bool stopRequested = false;
     int tunFd = -1;
@@ -161,7 +187,7 @@ struct StatsState {
     bool fullMode = false;
     bool blockAaaa = false;
     uint16_t aghDnsPort = 0;
-    std::shared_ptr<const std::vector<RuleEntry>> activeRules;
+    Rules activeRules;
     uint32_t dnsCacheTtlSeconds = 3600;
     std::unordered_map<std::string, DnsCacheEntry> dnsResponseCache;
     // Wakes the TUN reader's poll() immediately on stop, so the loop can sleep
@@ -216,8 +242,9 @@ struct ForwardTask {
     Ipv4UdpPacketView view4;
     Ipv6UdpPacketView view6;
     std::vector<uint8_t> query;
+    MatchResult match;
+    Rules rules;
     DnsQuestion question;
-    std::string matchedRule;
     std::vector<std::string> upstreams;
     uint16_t upstreamPort = 53;
     bool useCache = true;
@@ -286,42 +313,6 @@ std::string EscapeJson(const std::string &value)
     return out;
 }
 
-std::string ToLowerAscii(const std::string &value)
-{
-    std::string out = value;
-    for (char &ch : out) {
-        if (ch >= 'A' && ch <= 'Z') {
-            ch = static_cast<char>(ch - 'A' + 'a');
-        }
-    }
-    return out;
-}
-
-std::string Trim(const std::string &value)
-{
-    size_t start = 0;
-    while (start < value.size() && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n')) {
-        start++;
-    }
-
-    size_t end = value.size();
-    while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n')) {
-        end--;
-    }
-
-    return value.substr(start, end - start);
-}
-
-bool EndsWith(const std::string &value, const std::string &suffix)
-{
-    return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
-bool StartsWith(const std::string &value, const std::string &prefix)
-{
-    return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
-}
-
 bool ReadArgInt32(napi_env env, napi_value value, int32_t &out)
 {
     return napi_get_value_int32(env, value, &out) == napi_ok;
@@ -368,28 +359,6 @@ napi_value ReturnErrOrUndefined(napi_env env, const std::string &err)
     return MakeUtf8(env, err);
 }
 
-std::string ReadWholeFile(const std::string &path)
-{
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        return {};
-    }
-
-    std::string content;
-    char buffer[4096];
-    for (;;) {
-        ssize_t n = read(fd, buffer, sizeof(buffer));
-        if (n > 0) {
-            content.append(buffer, static_cast<size_t>(n));
-            continue;
-        }
-        break;
-    }
-
-    close(fd);
-    return content;
-}
-
 void AppendTextLine(const std::string &path, const std::string &line)
 {
     if (path.empty()) {
@@ -412,351 +381,6 @@ void AppendTextLine(const std::string &path, const std::string &line)
     }
 
     close(fd);
-}
-
-std::vector<std::string> SplitLines(const std::string &content)
-{
-    std::vector<std::string> lines;
-    size_t start = 0;
-    while (start <= content.size()) {
-        size_t end = content.find('\n', start);
-        if (end == std::string::npos) {
-            lines.push_back(content.substr(start));
-            break;
-        }
-        lines.push_back(content.substr(start, end - start));
-        start = end + 1;
-    }
-    return lines;
-}
-
-bool IsDomainChar(char ch)
-{
-    return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-';
-}
-
-bool LooksLikeDomain(const std::string &value)
-{
-    if (value.empty()) {
-        return false;
-    }
-    for (char ch : value) {
-        if (!IsDomainChar(ch)) {
-            return false;
-        }
-    }
-    return value.find('.') != std::string::npos;
-}
-
-bool LooksLikeRulePattern(const std::string &value)
-{
-    if (value.empty()) {
-        return false;
-    }
-
-    bool hasDot = false;
-    for (char ch : value) {
-        if (ch == '.') {
-            hasDot = true;
-            continue;
-        }
-        if (ch == '*') {
-            continue;
-        }
-        if (!IsDomainChar(ch)) {
-            return false;
-        }
-    }
-    return hasDot;
-}
-
-std::vector<std::string> SplitByChar(const std::string &value, char separator)
-{
-    std::vector<std::string> items;
-    size_t start = 0;
-    while (start <= value.size()) {
-        size_t end = value.find(separator, start);
-        if (end == std::string::npos) {
-            items.push_back(value.substr(start));
-            break;
-        }
-        items.push_back(value.substr(start, end - start));
-        start = end + 1;
-    }
-    return items;
-}
-
-void ApplyDnsTypeModifier(RuleEntry &rule, const std::string &modifierValue)
-{
-    bool allowA = false;
-    bool allowAAAA = false;
-    bool hasPositive = false;
-    bool hasNegativeA = false;
-    bool hasNegativeAAAA = false;
-
-    for (const std::string &partRaw : SplitByChar(modifierValue, '|')) {
-        std::string part = ToLowerAscii(Trim(partRaw));
-        if (part.empty()) {
-            continue;
-        }
-
-        bool negative = false;
-        if (part[0] == '~') {
-            negative = true;
-            part = Trim(part.substr(1));
-        }
-
-        if (part == "a") {
-            if (negative) {
-                hasNegativeA = true;
-            } else {
-                allowA = true;
-                hasPositive = true;
-            }
-        } else if (part == "aaaa") {
-            if (negative) {
-                hasNegativeAAAA = true;
-            } else {
-                allowAAAA = true;
-                hasPositive = true;
-            }
-        }
-    }
-
-    rule.dnstypeRestricted = true;
-    if (hasPositive) {
-        rule.matchTypeA = allowA;
-        rule.matchTypeAAAA = allowAAAA;
-    } else {
-        rule.matchTypeA = !hasNegativeA;
-        rule.matchTypeAAAA = !hasNegativeAAAA;
-    }
-}
-
-RuleEntry ParseRuleLine(const std::string &line, bool dnsAllowlist)
-{
-    RuleEntry rule;
-    std::string value = Trim(line);
-    if (value.empty() || value[0] == '!' || value[0] == '#') {
-        return rule;
-    }
-    if (value.find("##") != std::string::npos || value.find("#@#") != std::string::npos || value.find("#$#") != std::string::npos) {
-        return rule;
-    }
-
-    if (StartsWith(value, "@@")) {
-        rule.allow = true;
-        value = value.substr(2);
-    }
-
-    value = Trim(value);
-    if (value.empty()) {
-        return rule;
-    }
-
-    size_t spacePos = value.find_first_of(" \t");
-    if (spacePos != std::string::npos) {
-        std::string first = ToLowerAscii(Trim(value.substr(0, spacePos)));
-        std::string second = ToLowerAscii(Trim(value.substr(spacePos + 1)));
-        if ((first == "0.0.0.0" || first == "127.0.0.1" || first == "::" || first == "::1") && LooksLikeDomain(second)) {
-            value = second;
-        }
-    }
-
-    value = ToLowerAscii(value);
-    size_t optionPos = value.find('$');
-    std::string modifiers;
-    if (optionPos != std::string::npos) {
-        modifiers = value.substr(optionPos + 1);
-        value = value.substr(0, optionPos);
-    }
-    for (const std::string &modifierRaw : SplitByChar(modifiers, ',')) {
-        const std::string modifier = Trim(modifierRaw);
-        if (modifier == "important") {
-            rule.important = true;
-        } else if (modifier == "badfilter") {
-            rule.badfilter = true;
-        } else if (StartsWith(modifier, "dnstype=")) {
-            ApplyDnsTypeModifier(rule, modifier.substr(std::strlen("dnstype=")));
-        }
-    }
-
-    if (StartsWith(value, "||")) {
-        value = value.substr(2);
-    } else if (StartsWith(value, "|")) {
-        rule.exactHost = true;
-        value = value.substr(1);
-    }
-    size_t schemePos = value.find("://");
-    if (schemePos != std::string::npos) {
-        value = value.substr(schemePos + 3);
-        rule.exactHost = true;
-    }
-    if (StartsWith(value, "*.")) {
-        value = value.substr(2);
-    }
-    size_t slashPos = value.find('/');
-    if (slashPos != std::string::npos) {
-        value = value.substr(0, slashPos);
-        rule.exactHost = true;
-    }
-    size_t questionPos = value.find('?');
-    if (questionPos != std::string::npos) {
-        value = value.substr(0, questionPos);
-        rule.exactHost = true;
-    }
-    while (StartsWith(value, ".")) {
-        value = value.substr(1);
-    }
-    if (EndsWith(value, "^")) {
-        value.pop_back();
-    }
-    size_t caretPos = value.find('^');
-    if (caretPos != std::string::npos) {
-        value = value.substr(0, caretPos);
-    }
-    if (EndsWith(value, "|")) {
-        value.pop_back();
-        rule.exactHost = true;
-    }
-
-    value = Trim(value);
-    // The generated split-app allowlist uses a catch-all after its exact exceptions.
-    if (!LooksLikeRulePattern(value) && !(dnsAllowlist && value == "*")) {
-        return rule;
-    }
-
-    rule.pattern = value;
-    rule.original = line;
-    return rule;
-}
-
-std::vector<RuleEntry> LoadRulesSnapshot(const std::string &rulesPath, bool dnsAllowlist = false)
-{
-    std::vector<RuleEntry> rules;
-    std::vector<RuleEntry> badfilters;
-    const std::vector<std::string> lines = SplitLines(ReadWholeFile(rulesPath));
-    for (const std::string &line : lines) {
-        RuleEntry rule = ParseRuleLine(line, dnsAllowlist);
-        if (!rule.pattern.empty()) {
-            if (rule.badfilter) {
-                badfilters.push_back(rule);
-            } else {
-                rules.push_back(rule);
-            }
-        }
-    }
-    for (const RuleEntry &badfilter : badfilters) {
-        rules.erase(std::remove_if(rules.begin(), rules.end(), [&](const RuleEntry &rule) {
-            return rule.pattern == badfilter.pattern && rule.allow == badfilter.allow;
-        }), rules.end());
-    }
-    return rules;
-}
-
-bool WildcardMatch(const std::string &value, const std::string &pattern)
-{
-    size_t valuePos = 0;
-    size_t patternPos = 0;
-    size_t starPos = std::string::npos;
-    size_t matchPos = 0;
-    while (valuePos < value.size()) {
-        if (patternPos < pattern.size() && (pattern[patternPos] == value[valuePos])) {
-            valuePos++;
-            patternPos++;
-            continue;
-        }
-        if (patternPos < pattern.size() && pattern[patternPos] == '*') {
-            starPos = patternPos++;
-            matchPos = valuePos;
-            continue;
-        }
-        if (starPos != std::string::npos) {
-            patternPos = starPos + 1;
-            valuePos = ++matchPos;
-            continue;
-        }
-        return false;
-    }
-    while (patternPos < pattern.size() && pattern[patternPos] == '*') {
-        patternPos++;
-    }
-    return patternPos == pattern.size();
-}
-
-bool DomainMatches(const std::string &domain, const RuleEntry &rule)
-{
-    if (rule.pattern.find('*') != std::string::npos) {
-        if (WildcardMatch(domain, rule.pattern)) {
-            return true;
-        }
-        return !rule.exactHost && WildcardMatch(domain, "*." + rule.pattern);
-    }
-    if (domain == rule.pattern) {
-        return true;
-    }
-    return !rule.exactHost && domain.size() > rule.pattern.size() && EndsWith(domain, "." + rule.pattern);
-}
-
-bool DnsTypeMatches(const RuleEntry &rule, uint16_t qtype)
-{
-    if (!rule.dnstypeRestricted) {
-        return true;
-    }
-    if (qtype == 1) {
-        return rule.matchTypeA;
-    }
-    if (qtype == 28) {
-        return rule.matchTypeAAAA;
-    }
-    return false;
-}
-
-MatchResult MatchDomain(const std::string &domain, uint16_t qtype, const std::vector<RuleEntry> &rules)
-{
-    MatchResult bestBlock;
-    MatchResult bestAllow;
-
-    for (const RuleEntry &rule : rules) {
-        if (!DnsTypeMatches(rule, qtype)) {
-            continue;
-        }
-        if (!DomainMatches(domain, rule)) {
-            continue;
-        }
-        const size_t score = rule.pattern.size() + (rule.important ? 1000000U : 0U);
-        if (rule.allow) {
-            if (!bestAllow.matched || score >= bestAllow.score) {
-                bestAllow.matched = true;
-                bestAllow.score = score;
-                bestAllow.important = rule.important;
-                bestAllow.matchedRule = rule.original;
-            }
-        } else {
-            if (!bestBlock.matched || score >= bestBlock.score) {
-                bestBlock.matched = true;
-                bestBlock.score = score;
-                bestBlock.important = rule.important;
-                bestBlock.matchedRule = rule.original;
-            }
-        }
-    }
-
-    if (bestAllow.matched) {
-        if (bestBlock.matched && bestBlock.important && !bestAllow.important) {
-            bestBlock.blocked = true;
-            return bestBlock;
-        }
-        if (!bestBlock.matched || bestAllow.score >= bestBlock.score) {
-            bestAllow.blocked = false;
-            return bestAllow;
-        }
-    }
-    if (bestBlock.matched) {
-        bestBlock.blocked = true;
-        return bestBlock;
-    }
-    return {};
 }
 
 uint16_t Load16(const uint8_t *p)
@@ -874,7 +498,7 @@ DnsQuestion ParseDnsQuestion(const uint8_t *payload, size_t len)
     if (len < 17) {
         return question;
     }
-    if (Load16(payload + 4) == 0) {
+    if (Load16(payload + 4) != 1) {
         return question;
     }
 
@@ -893,6 +517,9 @@ DnsQuestion ParseDnsQuestion(const uint8_t *payload, size_t len)
         }
         for (size_t i = 0; i < labelLen; ++i) {
             char ch = static_cast<char>(payload[offset + i]);
+            if (ch == 0 || ch == '.') {
+                return question;
+            }
             if (ch >= 'A' && ch <= 'Z') {
                 ch = static_cast<char>(ch - 'A' + 'a');
             }
@@ -921,81 +548,109 @@ const char *QuestionTypeName(uint16_t qtype)
             return "AAAA";
         case 5:
             return "CNAME";
+        case 2:
+            return "NS";
+        case 6:
+            return "SOA";
+        case 12:
+            return "PTR";
         case 15:
             return "MX";
+        case 16:
+            return "TXT";
+        case 33:
+            return "SRV";
+        case 64:
+            return "SVCB";
+        case 65:
+            return "HTTPS";
+        case 255:
+            return "ANY";
+        case 257:
+            return "CAA";
         default:
             return "OTHER";
     }
 }
 
-MatchResult MatchDnsQuestion(const DnsQuestion &question, const std::vector<RuleEntry> *rules, bool blockAaaa)
+// Empty NOERROR for the IPv6 switch, SERVFAIL when no answer is available.
+std::vector<uint8_t> EmptyDnsReply(const uint8_t *query, const DnsQuestion &question, uint8_t rcode)
 {
-    if (blockAaaa) {
-        MatchResult match;
-        match.matched = true;
-        match.blocked = true;
-        match.matchedRule = "Block IPv6 (AAAA)";
-        return match;
-    }
-    return rules ? MatchDomain(question.name, question.qtype, *rules) : MatchResult {};
+    std::vector<uint8_t> out(query, query + question.questionEndOffset);
+    out[2] = 0x80 | (query[2] & 0x01);
+    out[3] = 0x80 | rcode;
+    Store16(out.data() + 4, 1);
+    std::fill(out.begin() + 6, out.begin() + 12, 0);
+    return out;
 }
 
-std::vector<uint8_t> BuildBlockedDnsResponse(const uint8_t *query, size_t len, const DnsQuestion &question,
-    bool emptyAnswer)
+std::vector<uint8_t> DnsServerFailure(const std::vector<uint8_t> &query, const DnsQuestion &question)
 {
-    if (len < question.questionEndOffset) {
+    return EmptyDnsReply(query.data(), question, 2);
+}
+
+std::vector<uint8_t> TakeWire(ShieldDecision result)
+{
+    auto *p = static_cast<uint8_t *>(result.wire);
+    if (!p) {
         return {};
     }
+    std::vector<uint8_t> bytes(p, p + result.size);
+    free(p);
+    return bytes;
+}
 
-    std::vector<uint8_t> out;
-    out.reserve(len + 32);
-    out.insert(out.end(), query, query + 2);
-    out.push_back(0x81);
-    out.push_back(0x80);
-    out.push_back(0x00);
-    out.push_back(0x01);
-
-    const bool synthesizeAddress = !emptyAnswer && (question.qtype == 1 || question.qtype == 28);
-    out.push_back(0x00);
-    out.push_back(synthesizeAddress ? 0x01 : 0x00);
-    out.push_back(0x00);
-    out.push_back(0x00);
-    out.push_back(0x00);
-    out.push_back(0x00);
-
-    out.insert(out.end(), query + 12, query + question.questionEndOffset);
-
-    if (!synthesizeAddress) {
-        return out;
-    }
-
-    out.push_back(0xC0);
-    out.push_back(0x0C);
-    out.push_back(static_cast<uint8_t>((question.qtype >> 8) & 0xFF));
-    out.push_back(static_cast<uint8_t>(question.qtype & 0xFF));
-    out.push_back(0x00);
-    out.push_back(0x01);
-    out.push_back(0x00);
-    out.push_back(0x00);
-    out.push_back(0x00);
-    out.push_back(0x3C);
-
-    if (question.qtype == 1) {
-        out.push_back(0x00);
-        out.push_back(0x04);
-        out.push_back(0x00);
-        out.push_back(0x00);
-        out.push_back(0x00);
-        out.push_back(0x00);
-    } else {
-        out.push_back(0x00);
-        out.push_back(0x10);
-        for (int i = 0; i < 16; ++i) {
-            out.push_back(0x00);
+MatchResult MatchDnsQuestion(const DnsQuestion &question, const Rules &rules, bool blockAaaa,
+    const uint8_t *query, size_t size)
+{
+    MatchResult match;
+    if (blockAaaa) {
+        match.blocked = true;
+        match.matchedRule = "Block IPv6 (AAAA)";
+        match.reply = EmptyDnsReply(query, question, 0);
+    } else if (rules) {
+        // Keep flags, name case, class and EDNS in the key. Only the transaction
+        // ID can vary; restore it on both local replies and CNAME queries.
+        std::string key;
+        size_t index = 0;
+        if (size <= 512) {
+            key.assign(reinterpret_cast<const char *>(query + 2), size - 2);
+            index = std::hash<std::string>{}(key) % rules->slots.size();
+            std::lock_guard<std::mutex> lock(rules->mu);
+            const auto &slot = rules->slots[index];
+            if (slot.key == key) {
+                match = slot.value;
+                if (!match.reply.empty()) {
+                    Store16(match.reply.data(), Load16(query));
+                }
+                if (!match.alias.empty()) {
+                    Store16(match.alias.data(), Load16(query));
+                }
+                return match;
+            }
+        }
+        const auto result = ShieldRulesMatch(rules->id, const_cast<char *>(question.name.c_str()),
+            question.qtype, const_cast<uint8_t *>(query), static_cast<int>(size));
+        if (result.rule) {
+            match.matchedRule = result.rule;
+            free(result.rule);
+        }
+        match.blocked = result.kind == 1;
+        match.allowed = result.allowed != 0;
+        if (result.kind == 3) {
+            match.alias = TakeWire(result);
+        } else if (result.kind < 0) {
+            match.reply = EmptyDnsReply(query, question, 2);
+        } else {
+            match.reply = TakeWire(result);
+        }
+        if (!key.empty() && result.kind >= 0 && match.matchedRule.size() <= 512 &&
+            match.reply.size() + match.alias.size() <= 512) {
+            std::lock_guard<std::mutex> lock(rules->mu);
+            rules->slots[index] = {std::move(key), match};
         }
     }
-
-    return out;
+    return match;
 }
 
 std::string BuildDnsCacheKey(const DnsQuestion &question)
@@ -1028,11 +683,11 @@ std::vector<uint8_t> CloneCachedDnsResponseForQuery(const std::vector<uint8_t> &
 }
 
 bool TryGetCachedDnsResponse(const DnsQuestion &question, const uint8_t *query, size_t queryLen,
-    std::vector<uint8_t> &response)
+    std::vector<uint8_t> &response, const Rules &rules, MatchResult &match)
 {
     const int64_t nowMs = NowMs();
     std::lock_guard<std::mutex> lock(g_state.mu);
-    if (g_state.dnsCacheTtlSeconds == 0) {
+    if (g_state.dnsCacheTtlSeconds == 0 || rules != g_state.activeRules) {
         return false;
     }
 
@@ -1042,25 +697,36 @@ bool TryGetCachedDnsResponse(const DnsQuestion &question, const uint8_t *query, 
         return false;
     }
 
+    if (entry->second.blocked) {
+        match.blocked = true;
+        match.matchedRule = entry->second.responseRule;
+    }
     response = CloneCachedDnsResponseForQuery(entry->second.response, query, queryLen);
     return !response.empty();
 }
 
-void StoreDnsResponseCache(const DnsQuestion &question, const std::vector<uint8_t> &response)
+void StoreDnsResponseCache(const DnsQuestion &question, const std::vector<uint8_t> &response, uint64_t session,
+    const Rules &rules, const MatchResult &match)
 {
-    if (response.size() < 2) {
+    // Never keep transient upstream errors or truncated replies for the cache TTL.
+    if (response.size() < 12 || (response[2] & 0x82) != 0x80) {
+        return;
+    }
+    const int rcode = response[3] & 0x0f;
+    if (rcode != 0 && rcode != 3) {  // NOERROR or NXDOMAIN
         return;
     }
 
     const int64_t nowMs = NowMs();
     std::lock_guard<std::mutex> lock(g_state.mu);
-    if (g_state.dnsCacheTtlSeconds == 0) {
+    if (g_state.dnsCacheTtlSeconds == 0 || rules != g_state.activeRules || (session && session != g_state.session)) {
         return;
     }
 
     PruneExpiredDnsCacheLocked(g_state, nowMs);
     g_state.dnsResponseCache[BuildDnsCacheKey(question)] = {response,
-        nowMs + static_cast<int64_t>(g_state.dnsCacheTtlSeconds) * 1000};
+        nowMs + static_cast<int64_t>(g_state.dnsCacheTtlSeconds) * 1000,
+        match.blocked, match.blocked ? match.matchedRule : std::string{}};
 }
 
 // Split a raw upstream string (comma / whitespace / newline separated) into an
@@ -1386,6 +1052,10 @@ void LogDnsEvent(const std::string &path, const std::string &domain, uint16_t qt
     }
 }
 
+std::vector<uint8_t> ResolveUpstream(const std::vector<uint8_t> &query, MatchResult &match, const Rules &rules,
+    const DnsQuestion &question, const std::vector<std::string> &upstreams, uint16_t port, bool tcp,
+    bool cache, std::string &source, std::string &error, uint64_t session = 0);
+
 // Resolve a filtered-through query upstream (or from cache) and write the
 // response back to the TUN device. Runs on a forward worker thread.
 void ProcessForwardTask(ForwardTask &task)
@@ -1394,35 +1064,16 @@ void ProcessForwardTask(ForwardTask &task)
     std::string source = "upstream";
     std::string responseError;
 
-    // In full mode the embedded AdGuardHome owns caching, so the C++ cache is
-    // bypassed to keep every query visible to AGH (accurate filtering/stats).
-    const bool cacheHit = task.useCache &&
-        TryGetCachedDnsResponse(task.question, task.query.data(), task.query.size(), dnsResponse);
-    if (task.useCache) {
-        std::lock_guard<std::mutex> lock(g_state.mu);
-        if (cacheHit) {
-            g_state.dnsCacheHits++;
-        } else {
-            g_state.dnsCacheMisses++;
-        }
-    }
+    dnsResponse = ResolveUpstream(task.query, task.match, task.rules, task.question, task.upstreams,
+        task.upstreamPort, false, task.useCache, source, responseError);
 
-    if (cacheHit) {
-        source = "cache";
-    } else {
-        dnsResponse = ForwardDnsQuery(task.query.data(), task.query.size(), task.upstreams, task.upstreamPort,
-            responseError);
-        if (task.useCache && !dnsResponse.empty()) {
-            StoreDnsResponseCache(task.question, dnsResponse);
-        }
-    }
-
-    if (dnsResponse.empty()) {
+    const bool upstreamFailed = dnsResponse.empty();
+    if (upstreamFailed) {
+        dnsResponse = DnsServerFailure(task.query, task.question);
         std::lock_guard<std::mutex> lock(g_state.mu);
         g_state.lastError = responseError;
         LogError("==/vpn_native/dns_error/ domain=%{public}s err=%{public}s", task.question.name.c_str(),
             responseError.c_str());
-        return;
     }
 
     const std::vector<uint8_t> responsePacket = task.isIpv6
@@ -1442,14 +1093,21 @@ void ProcessForwardTask(ForwardTask &task)
         return;
     }
 
-    LogDnsEvent(task.queryLogPath, task.question.name, task.question.qtype, false, task.matchedRule, source,
+    if (upstreamFailed) {
+        return;
+    }
+    LogDnsEvent(task.queryLogPath, task.question.name, task.question.qtype, task.match.blocked, task.match.matchedRule, source,
         task.query.size(), dnsResponse.size());
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
         g_state.lastQueryDomain = task.question.name;
-        g_state.lastMatchedRule = task.matchedRule;
+        g_state.lastMatchedRule = task.match.matchedRule;
         g_state.loggedQueries++;
-        g_state.allowedQueries++;
+        if (task.match.blocked) {
+            g_state.blockedQueries++;
+        } else {
+            g_state.allowedQueries++;
+        }
     }
 }
 
@@ -2012,6 +1670,59 @@ std::vector<uint8_t> ForwardDnsQueryTcp(const uint8_t *query, size_t len, const 
     return response;
 }
 
+// Aliases use the existing upstream, including its timeout and fallback.
+// Never cache a rewritten response under the original name across rule changes.
+std::vector<uint8_t> ResolveUpstream(const std::vector<uint8_t> &query, MatchResult &match, const Rules &rules,
+    const DnsQuestion &question, const std::vector<std::string> &upstreams, uint16_t port, bool tcp,
+    bool cache, std::string &source, std::string &error, uint64_t session)
+{
+    std::vector<uint8_t> answer;
+    const auto &alias = match.alias;
+    cache = cache && alias.empty();
+    if (cache) {
+        const bool hit = TryGetCachedDnsResponse(question, query.data(), query.size(), answer, rules, match);
+        std::lock_guard<std::mutex> lock(g_state.mu);
+        if (hit) {
+            g_state.dnsCacheHits++;
+            source = match.blocked ? "response-cache" : "cache";
+            return answer;
+        }
+        g_state.dnsCacheMisses++;
+    }
+    const auto &request = alias.empty() ? query : alias;
+    auto forward = tcp ? ForwardDnsQueryTcp : ForwardDnsQuery;
+    answer = forward(request.data(), request.size(), upstreams, port, error);
+    if (!alias.empty() && !answer.empty()) {
+        source = "rewrite";
+        answer = TakeWire(ShieldFinishAlias(const_cast<uint8_t *>(query.data()), query.size(),
+            const_cast<uint8_t *>(alias.data()), alias.size(), answer.data(), answer.size()));
+        if (answer.empty()) {
+            error = "invalid alias response";
+        }
+    } else if (rules && !match.allowed && answer.size() >= 12 && !(answer[2] & 0x02) && Load16(answer.data() + 6)) {
+        // Never inspect truncated packets: the client needs TC for its TCP retry.
+        auto result = ShieldRulesCheckAnswer(rules->id, const_cast<uint8_t *>(query.data()), query.size(),
+            answer.data(), answer.size());
+        if (result.rule) {
+            match.matchedRule = result.rule;
+            free(result.rule);
+        }
+        if (result.kind < 0) {
+            error = "invalid DNS response during rule check";
+            return {};
+        }
+        if (result.kind == 1) {
+            match.blocked = true;
+            source = "response";
+            answer = TakeWire(result);
+        }
+    }
+    if (cache && !answer.empty()) {
+        StoreDnsResponseCache(question, answer, session, rules, match);
+    }
+    return answer;
+}
+
 void SendTcpDnsResponse(int tunFd, TcpConn &c, const std::vector<uint8_t> &dnsResponse)
 {
     std::vector<uint8_t> stream;
@@ -2042,7 +1753,7 @@ void HandleTcpDnsQuery(int tunFd, TcpConn &c, const std::vector<uint8_t> &messag
         return;
     }
 
-    std::shared_ptr<const std::vector<RuleEntry>> rules;
+    Rules rules;
     std::string queryLogPath;
     std::vector<std::string> upstreams;
     bool blockAaaa = false;
@@ -2060,39 +1771,20 @@ void HandleTcpDnsQuery(int tunFd, TcpConn &c, const std::vector<uint8_t> &messag
 
     // Full mode forwards everything to the embedded AdGuardHome engine (which
     // performs all matching); lightweight mode matches locally and may block.
-    const MatchResult match = MatchDnsQuestion(question, fullMode ? nullptr : rules.get(), blockAaaa);
-    const std::vector<std::string> tcpUpstreams = fullMode ? std::vector<std::string>{"127.0.0.1"} : upstreams;
-    const uint16_t tcpPort = fullMode ? aghDnsPort : static_cast<uint16_t>(53);
-    const bool useCache = !fullMode;
-
-    std::vector<uint8_t> dnsResponse;
-    std::string source = "upstream";
+    auto match = MatchDnsQuestion(question, rules, blockAaaa, message.data(), message.size());
+    std::string source = match.blocked ? "blocked" : "rewrite";
     std::string responseError;
-    if (match.blocked) {
-        source = "blocked";
-        dnsResponse = BuildBlockedDnsResponse(message.data(), message.size(), question, blockAaaa);
-    } else {
-        const bool cacheHit = useCache &&
-            TryGetCachedDnsResponse(question, message.data(), message.size(), dnsResponse);
-        if (useCache) {
-            std::lock_guard<std::mutex> lock(g_state.mu);
-            if (cacheHit) {
-                g_state.dnsCacheHits++;
-            } else {
-                g_state.dnsCacheMisses++;
-            }
-        }
-        if (cacheHit) {
-            source = "cache";
-        } else {
-            dnsResponse = ForwardDnsQueryTcp(message.data(), message.size(), tcpUpstreams, tcpPort, responseError);
-            if (useCache && !dnsResponse.empty()) {
-                StoreDnsResponseCache(question, dnsResponse);
-            }
-        }
-    }
-
+    auto dnsResponse = std::move(match.reply);
     if (dnsResponse.empty()) {
+        source = "upstream";
+        if (fullMode) {
+            upstreams = {"127.0.0.1"};
+        }
+        dnsResponse = ResolveUpstream(message, match, rules, question, upstreams, fullMode ? aghDnsPort : 53,
+            true, !fullMode, source, responseError);
+    }
+    if (dnsResponse.empty()) {
+        SendTcpDnsResponse(tunFd, c, DnsServerFailure(message, question));
         std::lock_guard<std::mutex> lock(g_state.mu);
         g_state.lastError = responseError;
         LogError("==/vpn_native/tcp_dns_error/ domain=%{public}s err=%{public}s", question.name.c_str(),
@@ -2241,7 +1933,7 @@ void HandleDnsPacket(int tunFd, const uint8_t *packet, size_t len)
         return;
     }
 
-    std::shared_ptr<const std::vector<RuleEntry>> rules;
+    Rules rules;
     std::string queryLogPath;
     std::vector<std::string> upstreams;
     bool blockAaaa = false;
@@ -2259,20 +1951,10 @@ void HandleDnsPacket(int tunFd, const uint8_t *packet, size_t len)
 
     // Full mode forwards every query to the embedded AdGuardHome engine, which
     // performs all matching; lightweight mode matches locally and may block.
-    const MatchResult match = MatchDnsQuestion(question, fullMode ? nullptr : rules.get(), blockAaaa);
+    auto match = MatchDnsQuestion(question, rules, blockAaaa, dnsPayload, dnsLen);
 
-    if (match.blocked) {
-        // Blocked responses are synthesized locally (no network), so answer them
-        // inline on the reader thread instead of paying a queue hop.
-        const std::vector<uint8_t> dnsResponse = BuildBlockedDnsResponse(dnsPayload, dnsLen, question, blockAaaa);
-        if (dnsResponse.empty()) {
-            std::lock_guard<std::mutex> lock(g_state.mu);
-            g_state.lastError = "failed to synthesize blocked DNS response";
-            LogError("==/vpn_native/dns_error/ domain=%{public}s err=%{public}s", question.name.c_str(),
-                g_state.lastError.c_str());
-            return;
-        }
-
+    if (!match.reply.empty()) {
+        const auto &dnsResponse = match.reply;
         const std::vector<uint8_t> responsePacket = isIpv6
             ? BuildIpv6UdpResponse(view6, dnsResponse)
             : BuildIpv4UdpResponse(view4, dnsResponse);
@@ -2290,13 +1972,18 @@ void HandleDnsPacket(int tunFd, const uint8_t *packet, size_t len)
             return;
         }
 
-        LogDnsEvent(queryLogPath, question.name, question.qtype, true, match.matchedRule, "blocked", dnsLen,
+        LogDnsEvent(queryLogPath, question.name, question.qtype, match.blocked, match.matchedRule,
+            match.blocked ? "blocked" : "rewrite", dnsLen,
             dnsResponse.size());
         std::lock_guard<std::mutex> lock(g_state.mu);
         g_state.lastQueryDomain = question.name;
         g_state.lastMatchedRule = match.matchedRule;
         g_state.loggedQueries++;
-        g_state.blockedQueries++;
+        if (match.blocked) {
+            g_state.blockedQueries++;
+        } else {
+            g_state.allowedQueries++;
+        }
         return;
     }
 
@@ -2310,8 +1997,12 @@ void HandleDnsPacket(int tunFd, const uint8_t *packet, size_t len)
     task.view6 = view6;
     task.view6.dnsPayload = nullptr;
     task.query.assign(dnsPayload, dnsPayload + dnsLen);
+    task.match = std::move(match);
+    task.rules = std::move(rules);
     task.question = question;
-    task.matchedRule = fullMode ? "full-mode" : match.matchedRule;
+    if (fullMode) {
+        task.match.matchedRule = "full-mode";
+    }
     task.upstreams = fullMode ? std::vector<std::string>{"127.0.0.1"} : upstreams;
     task.upstreamPort = fullMode ? aghDnsPort : static_cast<uint16_t>(53);
     task.useCache = !fullMode;
@@ -2417,9 +2108,10 @@ void ReaderLoop(int tunFd, bool blockIpv6Connections)
 
 void ResetStatsLocked(StatsState &state, int fd, const std::string &dnsServerIp, const std::string &upstreamDnsIp,
     const std::string &rulesPath, const std::string &queryLogPath, uint32_t dnsCacheTtlSeconds, bool blockAaaa = false,
-    bool dnsAllowlist = false)
+    Rules rules = nullptr)
 {
     state.running = true;
+    ++state.session;
     state.stopRequested = false;
     state.tunFd = fd;
     state.startedAtMs = NowMs();
@@ -2433,8 +2125,8 @@ void ResetStatsLocked(StatsState &state, int fd, const std::string &dnsServerIp,
     state.allowedQueries = 0;
     state.blockedQueries = 0;
     state.loggedQueries = 0;
-        state.dnsCacheHits = 0;
-        state.dnsCacheMisses = 0;
+    state.dnsCacheHits = 0;
+    state.dnsCacheMisses = 0;
     state.lastQueryDomain.clear();
     state.lastMatchedRule.clear();
     state.lastError.clear();
@@ -2442,7 +2134,7 @@ void ResetStatsLocked(StatsState &state, int fd, const std::string &dnsServerIp,
     state.upstreamDnsIps = ParseUpstreamList(upstreamDnsIp);
     state.rulesPath = rulesPath;
     state.queryLogPath = queryLogPath;
-    state.activeRules = std::make_shared<const std::vector<RuleEntry>>(LoadRulesSnapshot(rulesPath, dnsAllowlist));
+    state.activeRules = std::move(rules);
     state.dnsCacheTtlSeconds = dnsCacheTtlSeconds;
     state.blockAaaa = blockAaaa;
     state.dnsResponseCache.clear();
@@ -2469,20 +2161,18 @@ std::string StopDnsFilter()
         g_state.dnsServerListenFd = -1;
         udpToClose = g_state.dnsServerUdpFd;
         g_state.dnsServerUdpFd = -1;
-        // Wake the reader's long poll right away; the fd itself is closed only
-        // after the reader has been joined (it still polls on it until exit).
+        // Wake the TUN or UDP listener and keep the eventfd until it exits.
         stopEventToClose = g_state.stopEventFd;
         g_state.stopEventFd = -1;
         if (stopEventToClose >= 0) {
             const uint64_t one = 1;
-            (void)write(stopEventToClose, &one, sizeof(one));
+            while (write(stopEventToClose, &one, sizeof(one)) < 0 && errno == EINTR) {
+            }
         }
     }
     // Close the TCP listening socket first so the accept loop unblocks and exits.
-    // The UDP loop instead exits via its SO_RCVTIMEO wakeup observing
-    // stopRequested, so its socket is closed after the loop is joined. In-flight
-    // connection/query handler threads are detached; they observe stopRequested
-    // between queries (or time out) and finish on their own.
+    // The UDP listener and TUN reader share the eventfd stop mechanism.
+    // Keep their descriptors alive until the corresponding loop has exited.
     if (listenToClose >= 0) {
         shutdown(listenToClose, SHUT_RDWR);
         close(listenToClose);
@@ -2490,14 +2180,14 @@ std::string StopDnsFilter()
     if (reader.joinable()) {
         reader.join();
     }
-    if (stopEventToClose >= 0) {
-        close(stopEventToClose);
-    }
     if (dnsServer.joinable()) {
         dnsServer.join();
     }
     if (dnsUdp.joinable()) {
         dnsUdp.join();
+    }
+    if (stopEventToClose >= 0) {
+        close(stopEventToClose);
     }
     if (udpToClose >= 0) {
         close(udpToClose);
@@ -2555,6 +2245,11 @@ std::string StartDnsFilter(int fd, const std::string &dnsServerIp, const std::st
 
     LogInfo("==/vpn_native/start/ fd=%{public}d dns=%{public}s upstream=%{public}s rules=%{public}s query=%{public}s cache_ttl=%{public}u",
         fd, dnsServerIp.c_str(), upstreamDnsIp.c_str(), rulesPath.c_str(), queryLogPath.c_str(), dnsCacheTtlSeconds);
+    std::string error;
+    auto rules = LoadRules(rulesPath, dnsAllowlist, error);
+    if (!rules) {
+        return error;
+    }
     StopDnsFilter();
 
     const int dupFd = dup(fd);
@@ -2570,7 +2265,7 @@ std::string StartDnsFilter(int fd, const std::string &dnsServerIp, const std::st
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
         ResetStatsLocked(g_state, dupFd, dnsServerIp, upstreamDnsIp, rulesPath, queryLogPath, dnsCacheTtlSeconds,
-            blockAaaa, dnsAllowlist);
+            blockAaaa, std::move(rules));
         g_state.stopEventFd = eventfd(0, EFD_NONBLOCK);
         g_state.worker = std::thread(ReaderLoop, dupFd, blockIpv6Connections);
     }
@@ -2717,72 +2412,54 @@ bool ReadExactly(int fd, uint8_t *buf, size_t len)
 }
 
 // Resolves one DNS query message (no transport framing) through the lightweight
-// engine: parse the question, match local rules (block) or serve from cache /
-// forward upstream over UDP, update stats and the query log. Returns the DNS
-// response bytes, or empty on parse/forward failure. Shared by the TCP and UDP
+// engine. Answer locally, serve from cache or forward upstream over UDP.
+// Return SERVFAIL on upstream failure and drop invalid or stale requests. Shared by the TCP and UDP
 // coexist listeners. Upstream is UDP on purpose: on HarmonyOS an app's UDP egress
 // to public resolvers works, while outbound TCP/53 may be blocked.
-std::vector<uint8_t> ResolveDnsMessage(const std::vector<uint8_t> &message)
+std::vector<uint8_t> ResolveDnsMessage(const std::vector<uint8_t> &message, uint64_t session)
 {
     const DnsQuestion question = ParseDnsQuestion(message.data(), message.size());
     if (!question.valid) {
         return {};
     }
 
-    std::shared_ptr<const std::vector<RuleEntry>> rules;
+    Rules rules;
     std::string queryLogPath;
     std::vector<std::string> upstreams;
     bool blockAaaa = false;
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
+        if (session != g_state.session || g_state.stopRequested) {
+            return {};
+        }
         rules = g_state.activeRules;
         queryLogPath = g_state.queryLogPath;
         upstreams = g_state.upstreamDnsIps;
         blockAaaa = g_state.blockAaaa && question.qtype == 28;
     }
 
-    const MatchResult match = MatchDnsQuestion(question, rules.get(), blockAaaa);
-
-    std::vector<uint8_t> dnsResponse;
-    std::string source = "upstream";
+    auto match = MatchDnsQuestion(question, rules, blockAaaa, message.data(), message.size());
+    std::string source = match.blocked ? "blocked" : "rewrite";
     std::string responseError;
-    if (match.blocked) {
-        source = "blocked";
-        dnsResponse = BuildBlockedDnsResponse(message.data(), message.size(), question, blockAaaa);
-    } else {
-        const bool cacheHit =
-            TryGetCachedDnsResponse(question, message.data(), message.size(), dnsResponse);
-        {
-            std::lock_guard<std::mutex> lock(g_state.mu);
-            if (cacheHit) {
-                g_state.dnsCacheHits++;
-            } else {
-                g_state.dnsCacheMisses++;
-            }
-        }
-        if (cacheHit) {
-            source = "cache";
-        } else {
-            dnsResponse = ForwardDnsQuery(message.data(), message.size(), upstreams,
-                static_cast<uint16_t>(53), responseError);
-            if (!dnsResponse.empty()) {
-                StoreDnsResponseCache(question, dnsResponse);
-            }
-        }
-    }
-
+    auto dnsResponse = std::move(match.reply);
     if (dnsResponse.empty()) {
-        std::lock_guard<std::mutex> lock(g_state.mu);
-        g_state.lastError = responseError;
-        LogError("==/vpn_native/lw_dns_error/ domain=%{public}s err=%{public}s", question.name.c_str(),
-            responseError.c_str());
-        return {};
+        source = "upstream";
+        dnsResponse = ResolveUpstream(message, match, rules, question, upstreams, 53, false, true,
+            source, responseError, session);
     }
 
-    LogDnsEvent(queryLogPath, question.name, question.qtype, match.blocked, match.matchedRule, source,
-        message.size(), dnsResponse.size());
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
+        if (session != g_state.session || g_state.stopRequested) {
+            return {};
+        }
+        if (dnsResponse.empty()) {
+            g_state.lastError = responseError;
+            LogError("==/vpn_native/lw_dns_error/ domain=%{public}s err=%{public}s", question.name.c_str(),
+                responseError.c_str());
+            return DnsServerFailure(message, question);
+        }
+
         g_state.lastQueryDomain = question.name;
         g_state.lastMatchedRule = match.matchedRule;
         g_state.loggedQueries++;
@@ -2792,13 +2469,15 @@ std::vector<uint8_t> ResolveDnsMessage(const std::vector<uint8_t> &message)
             g_state.allowedQueries++;
         }
     }
+    LogDnsEvent(queryLogPath, question.name, question.qtype, match.blocked, match.matchedRule, source,
+        message.size(), dnsResponse.size());
     return dnsResponse;
 }
 
 // Handles one accepted DNS-over-TCP connection: reads length-prefixed (RFC 7766)
 // query messages until the client closes, the server stops, or the socket goes
 // idle, replying to each. Runs on its own detached thread.
-void LwDnsServerConnLoop(int connFd)
+void LwDnsServerConnLoop(int connFd, uint64_t session)
 {
     timeval tv {};
     tv.tv_sec = 30;
@@ -2825,7 +2504,7 @@ void LwDnsServerConnLoop(int connFd)
             break;
         }
 
-        const std::vector<uint8_t> response = ResolveDnsMessage(query);
+        const std::vector<uint8_t> response = ResolveDnsMessage(query, session);
         if (response.empty()) {
             break;
         }
@@ -2845,7 +2524,7 @@ void LwDnsServerConnLoop(int connFd)
 
 // Accept loop for the lightweight DNS-over-TCP server. Exits when StopDnsFilter
 // closes the listening socket (accept fails).
-void LwDnsServerAcceptLoop(int listenFd)
+void LwDnsServerAcceptLoop(int listenFd, uint64_t session)
 {
     LogInfo("==/vpn_native/lw_dns_accept_loop/ fd=%{public}d", listenFd);
     for (;;) {
@@ -2870,7 +2549,7 @@ void LwDnsServerAcceptLoop(int listenFd)
             continue;
         }
         g_lwConnCount.fetch_add(1);
-        std::thread(LwDnsServerConnLoop, connFd).detach();
+        std::thread(LwDnsServerConnLoop, connFd, session).detach();
     }
     LogInfo("%{public}s", "==/vpn_native/lw_dns_accept_exit/");
 }
@@ -2878,22 +2557,30 @@ void LwDnsServerAcceptLoop(int listenFd)
 // Serve loop for the lightweight DNS-over-UDP listener. Receives a raw query
 // datagram (no 2-byte length prefix, unlike TCP), then resolves it on a detached
 // worker through the shared matcher/cache/upstream and replies to the sender from
-// the bound socket. The blocking recvfrom uses SO_RCVTIMEO so the loop can notice
-// stopRequested and exit; StopDnsFilter closes the socket after joining it.
-void LwDnsServerUdpLoop(int udpFd)
+// the bound socket. No periodic wakeups when the stop event is available.
+void LwDnsServerUdpLoop(int udpFd, int stopFd, uint64_t session)
 {
     LogInfo("==/vpn_native/lw_dns_udp_loop/ fd=%{public}d", udpFd);
+    pollfd fds[] = {{udpFd, POLLIN, 0}, {stopFd, POLLIN, 0}};
     for (;;) {
-        {
+        const int n = poll(fds, 2, stopFd >= 0 ? -1 : 500);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 || fds[1].revents || (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            break;
+        }
+        if (n == 0) {
             std::lock_guard<std::mutex> lock(g_state.mu);
             if (g_state.stopRequested) {
                 break;
             }
+            continue;
         }
         uint8_t buffer[2048];
         sockaddr_in cli {};
         socklen_t cliLen = sizeof(cli);
-        const ssize_t received = recvfrom(udpFd, buffer, sizeof(buffer), 0,
+        const ssize_t received = recvfrom(udpFd, buffer, sizeof(buffer), MSG_DONTWAIT,
             reinterpret_cast<sockaddr *>(&cli), &cliLen);
         if (received <= 0) {
             if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -2909,11 +2596,14 @@ void LwDnsServerUdpLoop(int udpFd)
         }
         g_lwUdpInflight.fetch_add(1);
         std::vector<uint8_t> query(buffer, buffer + received);
-        std::thread([udpFd, query = std::move(query), cli, cliLen]() {
-            const std::vector<uint8_t> response = ResolveDnsMessage(query);
+        std::thread([udpFd, query = std::move(query), cli, cliLen, session]() {
+            const std::vector<uint8_t> response = ResolveDnsMessage(query, session);
             if (!response.empty()) {
-                sendto(udpFd, response.data(), response.size(), 0,
-                    reinterpret_cast<const sockaddr *>(&cli), cliLen);
+                std::lock_guard<std::mutex> lock(g_state.mu);
+                if (session == g_state.session && !g_state.stopRequested) {
+                    sendto(udpFd, response.data(), response.size(), MSG_DONTWAIT,
+                        reinterpret_cast<const sockaddr *>(&cli), cliLen);
+                }
             }
             g_lwUdpInflight.fetch_sub(1);
         }).detach();
@@ -2947,6 +2637,11 @@ std::string StartLwDnsServer(const std::string &bindIp, uint16_t port, const std
     LogInfo("==/vpn_native/start_lw_dns_server/ bind=%{public}s port=%{public}u upstream=%{public}s rules=%{public}s",
         bindIp.c_str(), static_cast<unsigned>(port), upstreamDnsIp.c_str(), rulesPath.c_str());
 
+    std::string error;
+    auto rules = LoadRules(rulesPath, dnsAllowlist, error);
+    if (!rules) {
+        return error;
+    }
     StopDnsFilter();
 
     const int listenFd = socket(AF_INET, SOCK_STREAM, 0);
@@ -2981,11 +2676,6 @@ std::string StartLwDnsServer(const std::string &bindIp, uint16_t port, const std
     if (udpFd >= 0) {
         int udpReuse = 1;
         setsockopt(udpFd, SOL_SOCKET, SO_REUSEADDR, &udpReuse, sizeof(udpReuse));
-        // Periodic wakeups so the recv loop can observe stopRequested and exit.
-        timeval udpTimeout {};
-        udpTimeout.tv_sec = 1;
-        udpTimeout.tv_usec = 0;
-        setsockopt(udpFd, SOL_SOCKET, SO_RCVTIMEO, &udpTimeout, sizeof(udpTimeout));
         sockaddr_in udpAddr {};
         udpAddr.sin_family = AF_INET;
         udpAddr.sin_port = htons(port);
@@ -3008,13 +2698,14 @@ std::string StartLwDnsServer(const std::string &bindIp, uint16_t port, const std
         // -1 fd: no TUN. Seed the resolver state (rules/upstream/query log) the
         // same way the lightweight TUN path does; fullMode stays false.
         ResetStatsLocked(g_state, -1, bindIp, upstreamDnsIp, rulesPath, queryLogPath, dnsCacheTtlSeconds,
-            blockAaaa, dnsAllowlist);
+            blockAaaa, std::move(rules));
         g_state.fullMode = false;
         g_state.dnsServerListenFd = listenFd;
-        g_state.dnsServerThread = std::thread(LwDnsServerAcceptLoop, listenFd);
+        g_state.dnsServerThread = std::thread(LwDnsServerAcceptLoop, listenFd, g_state.session);
         if (udpFd >= 0) {
             g_state.dnsServerUdpFd = udpFd;
-            g_state.dnsServerUdpThread = std::thread(LwDnsServerUdpLoop, udpFd);
+            g_state.stopEventFd = eventfd(0, EFD_NONBLOCK);
+            g_state.dnsServerUdpThread = std::thread(LwDnsServerUdpLoop, udpFd, g_state.stopEventFd, g_state.session);
         }
     }
     LogInfo("==/vpn_native/lw_dns_server_started/ port=%{public}u udp=%{public}d",
@@ -3031,14 +2722,29 @@ std::string ReloadDnsRules(const std::string &rulesPath)
         return "rules path is required";
     }
 
-    auto fresh = std::make_shared<const std::vector<RuleEntry>>(LoadRulesSnapshot(rulesPath));
-    const size_t count = fresh->size();
+    std::string error;
+    auto fresh = LoadRules(rulesPath, false, error);
+    if (!fresh) {
+        return error;
+    }
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
-        g_state.rulesPath = rulesPath;
-        g_state.activeRules = std::move(fresh);
+        if (!g_state.running || g_state.fullMode || g_state.rulesPath != rulesPath) {
+            return "rule snapshot is no longer active";
+        }
+        g_state.activeRules.swap(fresh);
+        // The cache now includes decisions on aliases and returned addresses.
+        // Old in-flight snapshots also fail the identity check on insertion.
+        g_state.dnsResponseCache.clear();
     }
-    LogInfo("==/vpn_native/rules_reloaded/ rules=%{public}s count=%{public}zu", rulesPath.c_str(), count);
+    if (FullTunnelRunning()) {
+        if (char *err = ShieldTunnelSetImageRules(const_cast<char *>(rulesPath.c_str()))) {
+            std::string message(err);
+            AdGuardHomeFreeCString(err);
+            return message;
+        }
+    }
+    LogInfo("==/vpn_native/rules_reloaded/ rules=%{public}s", rulesPath.c_str());
     return {};
 }
 
@@ -3276,19 +2982,24 @@ napi_value JsStartLwDnsServer(napi_env env, napi_callback_info info)
 
 napi_value JsStartAppTunnel(napi_env env, napi_callback_info info)
 {
-    size_t argc = 7;
-    napi_value argv[7] {};
+    size_t argc = 8;
+    napi_value argv[8] {};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     int32_t fd = -1;
     int32_t dnsPort = 0;
     bool blockIPv6 = false;
-    std::string ipv4, ipv6, rules, logPath;
-    if (argc != 7 || !ReadArgInt32(env, argv[0], fd) || fd < 0 ||
+    std::string ipv4, ipv6, rules, logPath, imageRulesPath;
+    if (argc != 8 || !ReadArgInt32(env, argv[0], fd) || fd < 0 ||
         !ReadArgString(env, argv[1], ipv4) || !ReadArgString(env, argv[2], ipv6) ||
         !ReadArgInt32(env, argv[3], dnsPort) || dnsPort < 1 || dnsPort > 65535 ||
         !ReadArgBool(env, argv[4], blockIPv6) || !ReadArgString(env, argv[5], rules) ||
-        !ReadArgString(env, argv[6], logPath) || logPath.empty()) {
+        !ReadArgString(env, argv[6], logPath) || logPath.empty() || !ReadArgString(env, argv[7], imageRulesPath)) {
         return MakeUtf8(env, "invalid app tunnel configuration");
+    }
+    if (char *err = ShieldTunnelSetImageRules(imageRulesPath.data())) {
+        napi_value message = MakeUtf8(env, err);
+        AdGuardHomeFreeCString(err);
+        return message;
     }
     return ReturnErrOrUndefined(env, StartFullTunnel(fd, ipv4, ipv6, static_cast<uint16_t>(dnsPort),
         blockIPv6, rules, logPath));

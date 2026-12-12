@@ -1,0 +1,75 @@
+--- a/filtering/filtering.go
++++ b/filtering/filtering.go
+@@ -252,4 +252,7 @@
+ 	rulesStorage    *filterlist.RuleStorage
+ 	filteringEngine *urlfilter.DNSEngine
++
++	// In-memory lists only, in allow, block order. Replaced under engineLock.
++	customEngines [2]*urlfilter.DNSEngine
+ 
+ 	rulesStorageAllow    *filterlist.RuleStorage
+@@ -815,4 +818,38 @@
+ // Initialize urlfilter objects.
+ func (d *DNSFilter) initFiltering(ctx context.Context, allowFilters, blockFilters []Filter) (err error) {
++	// The app writes imported rules first, then the two custom profiles.
++	// Keep custom lists independent so $important and $badfilter from a
++	// lower priority list cannot cancel a higher priority decision.
++	var custom [2]*urlfilter.DNSEngine
++	for i, f := range blockFilters {
++		if f.ID != rulelist.URLFilterIDCustom || len(f.Data) == 0 {
++			continue
++		}
++		imported, text, found := strings.Cut("\n"+string(f.Data), "\n! hcs:custom\n")
++		if !found {
++			continue
++		}
++		blockFilters = slices.Clone(blockFilters)
++		blockFilters[i].Data = []byte(imported)
++		var groups [2][]string
++		for _, line := range strings.Split(text, "\n") {
++			idx := 1
++			if strings.HasPrefix(strings.TrimSpace(line), "@@") {
++				idx = 0
++			}
++			groups[idx] = append(groups[idx], line)
++		}
++		for idx, lines := range groups {
++			if len(lines) > 0 {
++				rs, e := newRuleStorage([]Filter{{ID: f.ID, Data: []byte(strings.Join(lines, "\n"))}})
++				if e != nil {
++					return e
++				}
++				custom[idx] = urlfilter.NewDNSEngine(rs)
++			}
++		}
++		break
++	}
++
+ 	rulesStorage, err := newRuleStorage(blockFilters)
+ 	if err != nil {
+@@ -835,4 +872,5 @@
+ 		d.rulesStorage = rulesStorage
+ 		d.filteringEngine = filteringEngine
++		d.customEngines = custom
+ 		d.rulesStorageAllow = rulesStorageAllow
+ 		d.filteringEngineAllow = filteringEngineAllow
+@@ -972,4 +1010,19 @@
+ 	// TODO(e.burkov):  Inspect if the above is true.
+ 	defer d.engineLock.RUnlock()
++
++	if setts.ProtectionEnabled {
++		for _, engine := range d.customEngines {
++			if engine == nil {
++				continue
++			}
++			result, matched := engine.MatchRequest(ufReq)
++			if rw := d.processDNSResultRewrites(result, host); rw.Reason != NotFilteredNotFound {
++				return rw, nil
++			}
++			if matched {
++				return d.matchHostProcessDNSResult(rrtype, result), nil
++			}
++		}
++	}
+ 
+ 	if setts.ProtectionEnabled && d.filteringEngineAllow != nil {

@@ -36,8 +36,18 @@ export function seedAghSubscriptionCache(vpnDir: string, workDir: string, url: s
   const destination = `${directory}/${id}.txt`;
   const staged = `${destination}.seed`;
   try {
-    if (!exists(source) || exists(destination)) {
+    if (!exists(source)) {
       return;
+    }
+    // A refresh in lite mode must be visible after switching to full mode.
+    // Keep a newer copy downloaded by AdGuardHome itself.
+    if (exists(destination)) {
+      const cached = fileIo.statSync(source);
+      const active = fileIo.statSync(destination);
+      if (cached.mtimeNs !== undefined && active.mtimeNs !== undefined
+        ? cached.mtimeNs <= active.mtimeNs : cached.mtime <= active.mtime) {
+        return;
+      }
     }
     if (!exists(directory)) {
       fileIo.mkdirSync(directory, true);

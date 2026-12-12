@@ -1,0 +1,16 @@
+--- a/querylog/querylogfile.go
++++ b/querylog/querylogfile.go
+@@ -163,6 +163,11 @@
+ 	defer rotations.Stop()
+ 
+-	for range rotations.C {
+-		l.checkAndRotate(ctx)
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-rotations.C:
++			l.checkAndRotate(ctx)
++		}
+ 	}
+ }

@@ -65,7 +65,7 @@ fi
 
 # The OHOS embedding/export sources live in this repo (outside the submodule)
 # so the corresponding source is tracked and the build is reproducible.
-for f in main_ohos_c_shared.go full_tunnel_ohos.go embed_ohos.go reset_dnsforward_ohos.go; do
+for f in image_filter.go lite_rules.go lite_filter.go lite_reply.go main_ohos_c_shared.go full_tunnel_ohos.go embed_ohos.go reset_dnsforward_ohos.go; do
   [[ -f "$EMBED_DIR/$f" ]] || { echo "[build] missing custom source: $EMBED_DIR/$f" >&2; exit 1; }
 done
 
@@ -75,8 +75,28 @@ INJECTED_EXPORT="$AGH_DIR/main_ohos_c_shared.go"
 INJECTED_TUNNEL="$AGH_DIR/full_tunnel_ohos.go"
 INJECTED_EMBED="$AGH_DIR/internal/home/embed_ohos.go"
 INJECTED_RESET="$AGH_DIR/internal/dnsforward/reset_ohos.go"
-cleanup_injected() { rm -f "$INJECTED_EXPORT" "$INJECTED_TUNNEL" "$INJECTED_EMBED" "$INJECTED_RESET"; }
+overlay="$(mktemp -d)"
+cleanup_injected() { rm -rf -- "$overlay"; rm -f "$INJECTED_EXPORT" "$INJECTED_TUNNEL" "$INJECTED_EMBED" "$INJECTED_RESET"; }
 trap cleanup_injected EXIT
+
+# Apply the app's rule order and short DNS log batches without editing the
+# pinned submodule. A context mismatch must fail the build.
+for file in filtering/filtering querylog/qlog querylog/querylogfile; do
+  name="${file##*/}"
+  tr -d '\r' < "$AGH_DIR/internal/$file.go" > "$overlay/$name.orig"
+  tr -d '\r' < "$EMBED_DIR/$name.patch" | patch -s -F0 -o "$overlay/$name.go" "$overlay/$name.orig"
+done
+cat > "$overlay/overlay.json" <<EOF
+{"Replace":{
+  "image_filter.go":"$EMBED_DIR/image_filter.go",
+  "lite_rules.go":"$EMBED_DIR/lite_rules.go",
+  "internal/filtering/lite_filter.go":"$EMBED_DIR/lite_filter.go",
+  "internal/dnsforward/lite_reply.go":"$EMBED_DIR/lite_reply.go",
+  "internal/filtering/filtering.go":"$overlay/filtering.go",
+  "internal/querylog/querylogfile.go":"$overlay/querylogfile.go",
+  "internal/querylog/qlog.go":"$overlay/qlog.go"
+}}
+EOF
 
 cp "$EMBED_DIR/main_ohos_c_shared.go" "$INJECTED_EXPORT"
 cp "$EMBED_DIR/full_tunnel_ohos.go" "$INJECTED_TUNNEL"
@@ -114,7 +134,7 @@ pushd "$AGH_DIR" >/dev/null
 # packaged lib dir.  Go c-shared uses external linking (cgo), so -extldflags
 # reaches the OHOS clang/lld.
 GOTOOLCHAIN="${GOTOOLCHAIN:-local}" GOOS="${GOOS:-openharmony}" GOARCH="${GOARCH:-arm64}" CGO_ENABLED="${CGO_ENABLED:-1}" \
-  go build -tags ohos_c_shared -buildmode=c-shared \
+  go build -overlay="$overlay/overlay.json" -tags ohos_c_shared -buildmode=c-shared \
     -ldflags "-X github.com/AdguardTeam/AdGuardHome/internal/version.version=v0.107.64 -extldflags=-Wl,-soname,libadguardhome_ohos.so" \
     -o "$OUT_DIR/libadguardhome_ohos.so" .
 popd >/dev/null

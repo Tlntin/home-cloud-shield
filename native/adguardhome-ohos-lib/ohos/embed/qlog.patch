@@ -1,0 +1,74 @@
+--- a/querylog/qlog.go
++++ b/querylog/qlog.go
+@@ -52,4 +52,6 @@
+ 
+ 	flushPending bool
++	flushTimer   *time.Timer
++	stopRotation context.CancelFunc
+ }
+ 
+@@ -92,4 +94,5 @@
+ 	}
+ 
++	ctx, l.stopRotation = context.WithCancel(ctx)
+ 	go l.periodicRotate(ctx)
+ 
+@@ -99,8 +102,18 @@
+ // Shutdown implements the [QueryLog] interface for *queryLog.
+ func (l *queryLog) Shutdown(ctx context.Context) (err error) {
++	if l.stopRotation != nil {
++		l.stopRotation()
++	}
++
+ 	l.confMu.RLock()
+ 	defer l.confMu.RUnlock()
+ 
+ 	if l.conf.FileEnabled {
++		l.bufferLock.Lock()
++		if l.flushTimer != nil {
++			l.flushTimer.Stop()
++			l.flushTimer = nil
++		}
++		l.bufferLock.Unlock()
+ 		err = l.flushLogBuffer(ctx)
+ 		if err != nil {
+@@ -157,4 +170,8 @@
+ 		defer l.bufferLock.Unlock()
+ 
++		if l.flushTimer != nil {
++			l.flushTimer.Stop()
++			l.flushTimer = nil
++		}
+ 		l.buffer.Clear()
+ 		l.flushPending = false
+@@ -253,5 +270,29 @@
+ 	l.buffer.Push(entry)
+ 
+-	if !l.flushPending && fileIsEnabled && l.buffer.Len() >= memSize {
++	// Coalesce bursts, with no periodic wakeup while idle. Reserve ring
++	// capacity for records arriving while a batch is being encoded.
++	if !l.flushPending && fileIsEnabled && memSize > 1 && l.buffer.Len() < (memSize+1)/2 {
++		if l.flushTimer == nil {
++			l.flushTimer = time.AfterFunc(500*time.Millisecond, func() {
++				l.bufferLock.Lock()
++				l.flushTimer = nil
++				if l.flushPending || l.buffer.Len() == 0 {
++					l.bufferLock.Unlock()
++					return
++				}
++				l.flushPending = true
++				l.bufferLock.Unlock()
++				if err := l.flushLogBuffer(ctx); err != nil {
++					l.logger.ErrorContext(ctx, "flushing batch", slogutil.KeyError, err)
++				}
++			})
++		}
++		return
++	}
++	if !l.flushPending && fileIsEnabled {
++		if l.flushTimer != nil {
++			l.flushTimer.Stop()
++			l.flushTimer = nil
++		}
+ 		l.flushPending = true
+ 

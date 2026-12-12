@@ -21,7 +21,7 @@ and the in-app open source notices display them offline.
 
 | Component | License | Upstream |
 | --- | --- | --- |
-| hev-socks5-tunnel 2.9.0 | MIT | https://github.com/heiher/hev-socks5-tunnel |
+| hev-socks5-tunnel 2.9.3 | MIT | https://github.com/heiher/hev-socks5-tunnel |
 | hev-socks5-core | MIT | https://github.com/heiher/hev-socks5-core |
 | hev-task-system | MIT | https://github.com/heiher/hev-task-system |
 | lwIP | BSD 3-Clause | https://github.com/heiher/lwip |
