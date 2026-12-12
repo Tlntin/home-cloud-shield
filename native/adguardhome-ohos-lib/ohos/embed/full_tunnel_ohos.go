@@ -15,7 +15,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -39,6 +41,7 @@ type appTunnel struct {
 	rules     map[netip.AddrPort]struct{}
 	logPath   string
 	logMu     sync.Mutex
+	https     *httpsPolicy
 }
 
 func parseTunnelRules(text string) (map[netip.AddrPort]struct{}, error) {
@@ -98,6 +101,63 @@ func ShieldTunnelValidateRules(rules *C.char) *C.char {
 //
 //export ShieldTunnelStart
 func ShieldTunnelStart(rules, logPath *C.char, dnsPort, blockIPv6 C.int) *C.char {
+	return startTunnel(rules, logPath, dnsPort, blockIPv6, nil)
+}
+
+//export ShieldTunnelStartHTTPS
+func ShieldTunnelStartHTTPS(rules, logPath *C.char, dnsPort, blockIPv6 C.int, paths, systemRoots *C.char) *C.char {
+	logFile := C.GoString(logPath)
+	policy, err := loadHTTPSPolicy(logFile, C.GoString(paths), C.GoString(systemRoots))
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	return startTunnel(rules, logPath, dnsPort, blockIPv6, policy)
+}
+
+//export ShieldTunnelValidateHTTPS
+func ShieldTunnelValidateHTTPS(paths, logPath, systemRoots *C.char) *C.char {
+	rules, log := C.GoString(paths), C.GoString(logPath)
+	var err error
+	if log == "" {
+		_, err = parseHTTPSPolicy(rules)
+	} else {
+		_, err = loadHTTPSPolicy(log, rules, C.GoString(systemRoots))
+	}
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	return nil
+}
+
+//export ShieldTunnelHTTPSCertificate
+func ShieldTunnelHTTPSCertificate(directory *C.char) *C.char {
+	_, certificate, err := readHTTPSCA(C.GoString(directory), true)
+	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return C.CString(fmt.Sprintf("%s: %s", pathErr.Op, pathErr.Err))
+		}
+		return C.CString(err.Error())
+	}
+	return C.CString(string(certificate))
+}
+
+//export ShieldTunnelSetHTTPSURLRules
+func ShieldTunnelSetHTTPSURLRules(path *C.char) *C.char {
+	name := C.GoString(path)
+	if name == "" {
+		activeHTTPSURLRules.Store(nil)
+		return nil
+	}
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	activeHTTPSURLRules.Store(compileHTTPSURLRules(string(data)))
+	return nil
+}
+
+func startTunnel(rules, logPath *C.char, dnsPort, blockIPv6 C.int, https *httpsPolicy) *C.char {
 	if tunnel != nil {
 		return C.CString("tunnel relay already running")
 	}
@@ -125,7 +185,7 @@ func ShieldTunnelStart(rules, logPath *C.char, dnsPort, blockIPv6 C.int) *C.char
 		ctx: ctx, cancel: cancel, listener: listener, done: make(chan struct{}),
 		password: hex.EncodeToString(secret[:]), rules: policy, logPath: path,
 		dns:       netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(dnsPort)),
-		blockIPv6: blockIPv6 != 0,
+		blockIPv6: blockIPv6 != 0, https: https,
 	}
 	go tunnel.serve()
 	return C.CString(fmt.Sprintf("%d\n%s", listener.Addr().(*net.TCPAddr).Port, tunnel.password))
@@ -142,6 +202,7 @@ func ShieldTunnelStop() {
 	tunnel.clients.Wait()
 	tunnel = nil
 	activeImages.Store(nil)
+	activeHTTPSURLRules.Store(nil)
 }
 
 func (t *appTunnel) record(network, action string, dst netip.AddrPort, reason string) {
@@ -323,10 +384,23 @@ func (t *appTunnel) handleTCP(client *net.TCPConn, dst netip.AddrPort) {
 	if tunnelReply(client, 0, 0) != nil {
 		return
 	}
+	t.relayTCP(client, remote, dst)
+}
+
+func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 	var fromClient, fromRemote io.Reader = client, remote
-	if dst.Port() == 80 && activeImages.Load() != nil {
+	if dst.Port() == 443 && t.https != nil {
+		var handled bool
+		fromClient, handled = t.relayHTTPS(client, remote, dst)
+		if handled {
+			return
+		}
+	}
+	if dst.Port() == 80 {
 		in, out := bufio.NewReaderSize(client, 32768), bufio.NewReaderSize(remote, 32768)
-		if relayImageHTTP(client, remote, in, out) {
+		if relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool) {
+			t.recordPlainHTTP(req, dst, blocked)
+		}) {
 			return
 		}
 		fromClient, fromRemote = in, out
@@ -346,6 +420,22 @@ func (t *appTunnel) handleTCP(client *net.TCPConn, dst netip.AddrPort) {
 		client.CloseWrite()
 	}
 	<-done
+}
+
+func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, blocked bool) {
+	authority, err := url.Parse("http://" + req.Host)
+	if err != nil || authority.Host != req.Host || authority.Hostname() == "" || len(req.Host) > 260 {
+		return
+	}
+	path := req.URL.EscapedPath()
+	if !strings.HasPrefix(path, "/") || len(path) > 2048 {
+		return
+	}
+	action := "allowed"
+	if blocked {
+		action = "blocked"
+	}
+	t.record("HTTP", action, dst, req.Method+" "+strings.ToLower(authority.Host)+path)
 }
 
 func (t *appTunnel) handleUDP(client *net.TCPConn, sourcePort uint16) {

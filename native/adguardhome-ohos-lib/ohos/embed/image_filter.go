@@ -123,48 +123,76 @@ func peekHead(r *bufio.Reader) []byte {
 
 const imageBlocked = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
 
-// Inspect only plain HTTP GETs. Explicit image fetches can be rejected before
-// forwarding. Otherwise wait for a real image MIME type, never guess by suffix.
-func relayImageHTTP(client, remote net.Conn, in, out *bufio.Reader) (finished bool) {
-	for activeImages.Load() != nil {
-		client.SetReadDeadline(time.Now().Add(5 * time.Second))
-		prefix, err := in.Peek(4)
-		if err != nil || string(prefix) != "GET " {
-			client.SetReadDeadline(time.Time{})
-			return false
+func peekRequestHead(r *bufio.Reader) []byte {
+	for n := 1; n <= 16; n++ {
+		prefix, err := r.Peek(n)
+		if err != nil {
+			return nil
 		}
-		head := peekHead(in)
+		c := prefix[n-1]
+		if c == ' ' && n > 1 {
+			return peekHead(r)
+		}
+		if c < 'A' || c > 'Z' {
+			return nil
+		}
+	}
+	return nil
+}
+
+// Report the HTTP/1 request header and keep the raw relay for bodies, upgrades
+// or framing we do not walk. Only the existing bodyless GETs use image rules.
+func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, report func(*http.Request, bool)) bool {
+	for {
+		client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		head := peekRequestHead(in)
 		client.SetReadDeadline(time.Time{})
 		if head == nil {
 			return false
 		}
 		req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
-		if err != nil || req.ProtoMajor != 1 || req.ContentLength != 0 || len(req.TransferEncoding) != 0 ||
+		if err != nil || req.ProtoMajor != 1 || req.Method == http.MethodConnect {
+			return false
+		}
+		if req.Method != http.MethodGet || req.ContentLength != 0 || len(req.TransferEncoding) != 0 ||
 			req.Header.Get("Upgrade") != "" || req.Header.Get("Expect") != "" {
+			report(req, false)
 			return false
 		}
 		dest := req.Header.Get("Sec-Fetch-Dest")
 		candidate := (dest == "" || dest == "image") && activeImages.Load().matches(req)
 		if candidate && dest == "image" {
+			report(req, true)
 			io.WriteString(client, imageBlocked)
 			return true
 		}
 		if _, err = io.CopyN(remote, in, int64(len(head))); err != nil {
 			return true
 		}
+		if !candidate {
+			report(req, false)
+		}
 		remote.SetReadDeadline(time.Now().Add(15 * time.Second))
 		reply := peekHead(out)
 		remote.SetReadDeadline(time.Time{})
 		if reply == nil {
+			if candidate {
+				report(req, false)
+			}
 			return false
 		}
 		res, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(reply)), req)
-		if err != nil || res.ProtoMajor != 1 || res.StatusCode < 200 {
-			return false
+		responseOK := err == nil && res.ProtoMajor == 1 && res.StatusCode >= 200
+		blocked := candidate && responseOK && strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "image/")
+		if candidate {
+			report(req, blocked)
 		}
-		if candidate && strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "image/") {
+		if blocked {
 			io.WriteString(client, imageBlocked)
 			return true
+		}
+		if !responseOK {
+			return false
 		}
 		// A fixed-length response allows another GET on this connection.
 		if res.ContentLength < 0 || len(res.TransferEncoding) != 0 || req.Close || res.Close {
@@ -177,5 +205,4 @@ func relayImageHTTP(client, remote net.Conn, in, out *bufio.Reader) (finished bo
 			return true
 		}
 	}
-	return false
 }

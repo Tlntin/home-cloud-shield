@@ -17,6 +17,8 @@ import { geoLocationManager } from '@kit.LocationKit';
 import { webview } from '@kit.ArkWeb';
 import { taskpool, util } from '@kit.ArkTS';
 import { formatTunnelLine, TunnelLogLabels } from '../data/DebugLogFiles';
+import { formatHTTPSURLRule, HTTPSInspectionMigration, NetworkRequestActivity, migrateHTTPSInspection, readNetworkActivity,
+  withoutHTTPSURLRules } from '../data/HTTPSActivity';
 import { writeDebugHistory } from '../data/DebugLogExport';
 import { dnsLogDb, DnsLogRow, DnsLogSummary } from '../data/DnsLogDb';
 import { dnsStats } from '../data/DnsStats';
@@ -34,7 +36,7 @@ import { blurTitleBar } from '../components/BlurTitleBar';
 import { DEFAULT_SHIELD_PALETTE, paletteAlpha, SHIELD_PALETTES, ShieldColors, ShieldPalette,
   shieldPalette } from '../theme/ShieldPalette';
 import {
-  APP_SPLIT_MAX_BUNDLES, APP_TUNNEL_LOG_FILE, APP_TUNNEL_RULES_MAX_LENGTH,
+  APP_SPLIT_MAX_BUNDLES, APP_TUNNEL_LOG_FILE, APP_TUNNEL_RULES_MAX_LENGTH, HTTPS_ALL_HOSTS, httpsSystemRootsPath,
   AppSplitEntry, AppSplitFile, AppSplitMode, isValidBundleName,
   normalizeAppSplitList, normalizeAppSplitMode, parseAppSplitDnsAllowlist
 } from '../data/AppSplit';
@@ -171,6 +173,7 @@ const WANT_CLEAR_DNS_LOG_ON_START = 'clearDnsLogOnStart';
 const WANT_CLEAR_DEBUG_LOG_ON_START = 'clearDebugLogOnStart';
 const DEFAULT_DNS_CACHE_TTL_SECONDS = 3600;
 const CUSTOM_BLOCK_RULE_PROFILE_ID = 'custom_block_rules';
+const MIGRATED_HTTPS_RULE_PROFILE_ID = 'hcs_migrated_https_path_rules';
 const CUSTOM_ALLOW_RULE_PROFILE_ID = 'custom_allow_rules';
 type LangCode = 'zhHans' | 'en' | 'zhHant';
 type PreferredLangCode = 'zh-Hans' | 'en-Latn-US' | 'zh-Hant';
@@ -888,6 +891,8 @@ interface PersistState {
   appSplitDnsAllowlist?: string;
   appTunnelEnabled?: boolean;
   appTunnelRules?: string;
+  httpsPathsEnabled?: boolean;
+  httpsPaths?: string;
   currentTab: number;
 }
 
@@ -1078,6 +1083,15 @@ struct Index {
   @State appTunnelRules: string = '';
   @State appTunnelRulesDraft: string = '';
   @State appTunnelRulesError: string = '';
+  @State httpsPathsEnabled: boolean = false;
+  @State httpsProxySwitchRevision: number = 0;
+  @State httpsPaths: string = '';
+  @State httpsDomainDraft: string = '';
+  @State showHTTPSDomains: boolean = false;
+  @State httpsPathsFeedback: string = '';
+  @State httpsCertificateExporting: boolean = false;
+  @State showNetworkActivity: boolean = false;
+  @State recentNetworkRequests: NetworkRequestActivity[] = [];
   private appTunnelAvailable: boolean = vpnclientbridge.appTunnelAvailable();
   @State showAppSplitAddSheet: boolean = false;
   @State appSplitBundleInput: string = '';
@@ -3452,9 +3466,16 @@ struct Index {
     if (template !== undefined) {
       return formatRuleEditTemplate(template, this.ruleComposerFieldText);
     }
+    if (this.ruleComposerHasHTTPSURL()) {
+      return formatHTTPSURLRule(this.ruleComposerFieldText, this.ruleComposerAllow);
+    }
     const domain: string = this.ruleComposerHost();
     return domain ? formatVisualDnsRule(domain, this.ruleComposerAllow, this.ruleComposerScope,
       this.ruleComposerQueryType, this.ruleComposerImageOnly, this.ruleComposerImportant) : '';
+  }
+
+  private ruleComposerHasHTTPSURL(): boolean {
+    return this.ruleComposerFieldText.trim().toLowerCase().startsWith('https://');
   }
 
   private ruleComposerHost(): string {
@@ -4218,6 +4239,19 @@ struct Index {
     }
     const targetRule: string = this.buildRuleLineForDomain(normalizedDomain, allow);
     const oppositeRule: string = this.buildRuleLineForDomain(normalizedDomain, !allow);
+    this.currentTab = 1;
+    const unchanged: boolean | undefined = this.saveQuickRule(targetRule, oppositeRule, allow, false);
+    if (unchanged === undefined) {
+      return;
+    }
+    this.showDnsSheet = false;
+    this.showDomainSheet = false;
+    this.setConfigFeedback(unchanged ? this.t('ruleAlreadyExists', normalizedDomain) :
+      this.t('ruleAddedNeedsRestart', normalizedDomain));
+  }
+
+  private saveQuickRule(targetRule: string, oppositeRule: string, allow: boolean,
+    replaceDisabled: boolean): boolean | undefined {
     const targetProfileId: string = allow ? CUSTOM_ALLOW_RULE_PROFILE_ID : CUSTOM_BLOCK_RULE_PROFILE_ID;
     const oppositeProfileId: string = allow ? CUSTOM_BLOCK_RULE_PROFILE_ID : CUSTOM_ALLOW_RULE_PROFILE_ID;
     let targetExistsBefore: boolean = false;
@@ -4229,29 +4263,34 @@ struct Index {
       const originalLines: string[] = this.ruleProfileLines(profile.content);
       let nextLines: string[] = originalLines.slice();
       if (profile.id === oppositeProfileId) {
-        if (nextLines.includes(oppositeRule)) {
-          oppositeExistsBefore = true;
-          nextLines = nextLines.filter((line: string) => line !== oppositeRule);
-        }
+        nextLines = nextLines.filter((line: string) => (replaceDisabled ? ruleLineText(line) : line) !== oppositeRule);
+        oppositeExistsBefore = nextLines.length !== originalLines.length;
       }
       if (profile.id === targetProfileId) {
-        if (nextLines.includes(targetRule)) {
-          targetExistsBefore = true;
-        } else {
+        targetExistsBefore = nextLines.includes(targetRule);
+        if (replaceDisabled) {
+          nextLines = nextLines.filter((line: string) => line === targetRule || ruleLineText(line) !== targetRule);
+        }
+        if (!targetExistsBefore) {
           nextLines.push(targetRule);
         }
       }
       return this.updateRuleProfileContent(profile, nextLines, originalLines);
     });
-    this.currentTab = 1;
-    if (!this.commitRuleProfiles(nextProfiles)) {
+    return this.commitRuleProfiles(nextProfiles) ? targetExistsBefore && !oppositeExistsBefore : undefined;
+  }
+
+  private saveHTTPSActivityRule(url: string, allow: boolean): void {
+    const rule: string = formatHTTPSURLRule(url, allow);
+    if (rule.length === 0 || this.saveQuickRule(rule, formatHTTPSURLRule(url, !allow), allow, true) === undefined) {
       return;
     }
-    this.showDnsSheet = false;
-    this.showDomainSheet = false;
-    this.setConfigFeedback(targetExistsBefore && !oppositeExistsBefore
-      ? this.t('ruleAlreadyExists', normalizedDomain)
-      : this.t('ruleAddedNeedsRestart', normalizedDomain));
+    const profileId: string = allow ? CUSTOM_ALLOW_RULE_PROFILE_ID : CUSTOM_BLOCK_RULE_PROFILE_ID;
+    const enabled: boolean = this.ruleProfiles.some((item: RuleProfile) => item.id === profileId && item.enabled);
+    this.ensurePromptAction()?.showToast({ message: enabled ?
+      this.tri('Saved in Custom rules', '已保存到自定义规则', '已儲存到自訂規則') :
+      this.tri('Saved. Enable its rule list in Configuration.', '已保存。请在配置页启用对应的规则列表。',
+        '已儲存。請在設定頁啟用對應的規則清單。') });
   }
 
   private confirmAddRuleForDomain(domain: string): void {
@@ -5029,6 +5068,7 @@ struct Index {
     // (auto-)start, so the extension reads a fresh config on launch.
     this.writeNotifyConfigFile();
     this.ensureRuleProfilesInitialized();
+    this.migrateLegacyHTTPSRules();
     this.autoStartAttempted = false;
     this.applyTheme(this.themeMode);
     this.initWindowAvoidPadding();
@@ -5456,6 +5496,8 @@ struct Index {
       this.appTunnelEnabled = state.appTunnelEnabled !== false;
       this.appTunnelRules = typeof state.appTunnelRules === 'string' ? state.appTunnelRules : '';
       this.appTunnelRulesDraft = this.appTunnelRules;
+      this.httpsPathsEnabled = state.httpsPathsEnabled === true;
+      this.httpsPaths = typeof state.httpsPaths === 'string' ? state.httpsPaths : '';
       if (typeof state.autoStartFilterEnabled === 'boolean') {
         this.autoStartFilterEnabled = state.autoStartFilterEnabled;
       }
@@ -5655,6 +5697,8 @@ struct Index {
       appSplitDnsAllowlist: this.appSplitDnsAllowlist,
       appTunnelEnabled: this.appTunnelEnabled,
       appTunnelRules: this.appTunnelRules,
+      httpsPathsEnabled: this.httpsPathsEnabled,
+      httpsPaths: this.httpsPaths,
       currentTab: this.currentTab,
     };
     const serialized = JSON.stringify(state);
@@ -5935,8 +5979,7 @@ struct Index {
     }
   }
 
-  // Open the "recent DNS requests" sheet pre-filtered to a tab (used by the home
-  // allowed/blocked stat cards so a tap jumps straight to that filter).
+  // Open the "recent DNS requests" sheet pre-filtered to the tapped badge.
   private openDnsSheetWithFilter(filter: QueryActionFilter): void {
     this.dnsActionFilter = filter;
     this.dnsPage = 0;
@@ -5949,20 +5992,6 @@ struct Index {
   // counts + the current page + the leaderboard window). Kept synchronous-named so
   // the refresh timer and filter/search/page handlers can call it fire-and-forget.
   private refreshQueryLog(): void {
-    if (this.suppressRuntimeArtifacts) {
-      // Wipe once, not every tick — reassigning @State arrays each 1.2s forces
-      // pointless re-renders while idle.
-      if (this.queryEvents.length > 0 || this.recentRows.length > 0
-        || this.querySummary.total !== 0 || this.dnsFilteredCount !== 0) {
-        this.queryEvents = [];
-        this.recentRows = [];
-        this.querySummary = defaultQuerySummary();
-        this.dnsFilteredCount = 0;
-        this.dnsLoadedQueryKey = '';
-        this.recentRowsLoaded = false;
-      }
-      return;
-    }
     this.refreshDnsLogAsync().catch(() => {
     });
   }
@@ -5989,18 +6018,13 @@ struct Index {
       const seed: DnsLogSummary = await dnsLogDb.summary();
       dnsStats.seedFrom(seed);
     }
-    if (!this.suppressRuntimeArtifacts) {
-      this.querySummary = this.statsToQuerySummary();
-    }
+    this.querySummary = this.statsToQuerySummary();
     this.dnsDbReady = true;
     this.refreshDnsLogAsync().catch(() => {
     });
   }
 
   private async refreshDnsLogAsync(): Promise<void> {
-    if (this.suppressRuntimeArtifacts) {
-      return;
-    }
     if (!this.dnsDbReady) {
       await this.initDnsDb();
       if (!this.dnsDbReady) {
@@ -6014,7 +6038,10 @@ struct Index {
     try {
       // Each engine writes its own log. Read both tails so requests remain visible
       // while the VPN is switching engines or the running engine differs from the setting.
-      const ingested: number = await this.ingestDnsLog(false) + await this.ingestDnsLog(true);
+      // A missing VPN snapshot stops live ingestion, while the database remains
+      // available for history. The in-process DNS proxy has its own live flag.
+      const canIngest: boolean = !this.suppressRuntimeArtifacts || this.dnsProxyRunning;
+      const ingested: number = canIngest ? await this.ingestDnsLog(false) + await this.ingestDnsLog(true) : 0;
       const now: number = Date.now();
       let pruned: boolean = false;
       if (now - this.lastDnsLogPruneAt >= LOG_MAINTENANCE_INTERVAL_MS) {
@@ -6026,9 +6053,8 @@ struct Index {
       // (DnsStats) — no COUNT/SUM aggregation over the table on the refresh tick
       // anymore; that full-table scan froze (and could crash) the app once the
       // log held tens of thousands of rows.
-      // recentRowsLoaded doubles as the "displays primed" flag: false right
-      // after launch or a suppression wipe, so the cached totals reappear even
-      // before any new row is ingested.
+      // recentRowsLoaded also marks the initial load so cached totals appear
+      // even before any new row is ingested.
       if (ingested > 0 || !this.recentRowsLoaded) {
         this.querySummary = this.statsToQuerySummary();
       }
@@ -6275,6 +6301,11 @@ struct Index {
       index -= 1;
     }
     const connections = this.logPreviewTail(this.appTunnelLogFilePath).split('\n');
+    const recent: NetworkRequestActivity[] = readNetworkActivity(connections, cutoff, 60);
+    if (recent.length !== this.recentNetworkRequests.length || recent.some((item: NetworkRequestActivity, i: number) =>
+      item.key !== this.recentNetworkRequests[i].key)) {
+      this.recentNetworkRequests = recent;
+    }
     const labels = this.tunnelLogLabels();
     let connectionCount = 0;
     for (let i = connections.length - 1; i >= 0 && connectionCount < 50; i--) {
@@ -6665,6 +6696,9 @@ struct Index {
     this.ruleProfiles = next;
     const merged = this.buildMergedRulesText();
     const changed = merged !== this.rulesText || this.rulesDirty;
+    const httpsOnlyChange: boolean = changed && !this.rulesDirty &&
+      (merged.includes('|https://') || this.rulesText.includes('|https://')) &&
+      withoutHTTPSURLRules(merged) === withoutHTTPSURLRules(this.rulesText);
     const saved = this.savePersistState(true);
     if (!saved || (changed && !this.writeRuntimeRules(merged))) {
       this.ruleProfiles = previous;
@@ -6684,7 +6718,9 @@ struct Index {
     this.errorText = '';
     if (changed) {
       this.appendDebugLog(`==/vpn_ui/rules_saved/ bytes=${merged.length}`);
-      this.applySavedRules();
+      if (!httpsOnlyChange) {
+        this.applySavedRules();
+      }
     }
     return true;
   }
@@ -9653,6 +9689,9 @@ struct Index {
     }
     if (cfg.mode === 'only' && cfg.bundles.length > 0 && this.appTunnelEnabled && this.appTunnelAvailable) {
       cfg.tunnelRules = this.appTunnelRules;
+      if (this.httpsPathsEnabled) {
+        cfg.httpsPaths = this.httpsPaths.trim() || HTTPS_ALL_HOSTS;
+      }
     }
     const content: string = JSON.stringify(cfg);
     if (content === this.lastAppSplitFileContent) {
@@ -9721,6 +9760,145 @@ struct Index {
       this.appTunnelRulesDraft = rules;
     }
     this.appTunnelRulesError = '';
+  }
+
+  private migrateLegacyHTTPSRules(): boolean {
+    if (!this.httpsPaths.includes('/')) {
+      return true;
+    }
+    const migrated: HTTPSInspectionMigration | undefined = migrateHTTPSInspection(this.httpsPaths);
+    if (migrated === undefined) {
+      this.httpsPathsFeedback = this.tri('Could not move the previous HTTPS path rules.',
+        '无法迁移旧版 HTTPS 路径规则。', '無法移轉舊版 HTTPS 路徑規則。');
+      return false;
+    }
+    const existing: RuleProfile | undefined = this.ruleProfiles.find((profile: RuleProfile) =>
+      profile.id === MIGRATED_HTTPS_RULE_PROFILE_ID);
+    const lines: string[] = existing === undefined ? [] : this.ruleProfileLines(existing.content);
+    const missing: string[] = migrated.rules.filter((rule: string) => !lines.some((line: string) => ruleLineText(line) === rule));
+    const profiles: RuleProfile[] = existing === undefined ?
+      this.normalizeRuleProfiles(this.ruleProfiles.concat([
+        this.createRuleProfile(this.tri('HTTPS path rules', 'HTTPS 路径规则', 'HTTPS 路徑規則'),
+          missing.join('\n'), true, MIGRATED_HTTPS_RULE_PROFILE_ID)
+      ])) :
+      this.ruleProfiles.map((profile: RuleProfile) => profile.id === MIGRATED_HTTPS_RULE_PROFILE_ID && missing.length > 0 ?
+        this.updateRuleProfileContent(profile, lines.concat(missing), lines) : profile);
+    // Persist the Config rules before replacing the old inline rules, so an
+    // interrupted migration never leaves a previously blocked path unprotected.
+    if (!this.commitRuleProfiles(profiles)) {
+      return false;
+    }
+    return this.saveHTTPSPaths(this.httpsPathsEnabled, migrated.hosts.join('\n'), false);
+  }
+
+  private httpsDomainsLabel(): string {
+    return this.tri('Limit hostnames (optional)', '限定域名（可选）', '限定網域（選填）');
+  }
+
+  private httpsDomainSummary(): string {
+    const count: number = parseAppSplitDnsAllowlist(this.httpsPaths)?.length ?? 0;
+    return count === 0 ? this.tri('All hostnames', '全部域名', '所有網域') :
+      this.tri(`${count} configured`, `已选 ${count} 个`, `已選 ${count} 個`);
+  }
+
+  private openHTTPSDomains(): void {
+    if (this.migrateLegacyHTTPSRules()) {
+      this.httpsDomainDraft = this.httpsPaths;
+      this.httpsPathsFeedback = '';
+      this.showHTTPSDomains = true;
+    }
+  }
+
+  private httpsProxyTitle(): string {
+    return this.tri('HTTPS proxy (experimental)', '代理 HTTPS（实验性）', '代理 HTTPS（實驗性）');
+  }
+
+  private httpsProxySetupHint(): string {
+    if (!this.httpsPathsEnabled && this.appSplitEnabledBundles().length === 0) {
+      return this.tri('Enable an app in the list above first.',
+        '请先在上方应用列表启用至少一个应用。', '請先在上方應用程式清單啟用至少一個應用程式。');
+    }
+    return '';
+  }
+
+  private changeHTTPSProxy(enabled: boolean): void {
+    if (enabled && this.appSplitEnabledBundles().length === 0) {
+      this.httpsPathsFeedback = '';
+      this.appSplitScroller.scrollEdge(Edge.Top);
+    } else if (this.saveHTTPSPaths(enabled)) {
+      return;
+    }
+    // Restore the persisted switch state after a setup prompt or a failed save.
+    this.httpsProxySwitchRevision++;
+  }
+
+  private saveHTTPSDomains(): void {
+    const hosts: string[] | undefined = parseAppSplitDnsAllowlist(this.httpsDomainDraft);
+    if (hosts === undefined) {
+      this.httpsPathsFeedback = this.tri('Enter hostnames only, for example www.example.com.',
+        '请输入域名，例如 www.example.com。', '請輸入網域，例如 www.example.com。');
+      return;
+    }
+    if (this.saveHTTPSPaths(this.httpsPathsEnabled, hosts.join('\n'))) {
+      this.showHTTPSDomains = false;
+    }
+  }
+
+  private saveHTTPSPaths(enabled: boolean, domains: string = this.httpsPaths, verify: boolean = true): boolean {
+    this.httpsPathsFeedback = '';
+    if (verify && (enabled || domains !== this.httpsPaths)) {
+      const error: string | undefined = enabled ?
+        vpnclientbridge.validateHTTPSPaths(domains.trim() || HTTPS_ALL_HOSTS, this.appTunnelLogFilePath, httpsSystemRootsPath()) :
+        vpnclientbridge.validateHTTPSPaths(domains);
+      if (error !== undefined) {
+        const line: string | undefined = error.match(/line (\d+)$/)?.[1];
+        if (line !== undefined) {
+          this.httpsPathsFeedback =
+            this.tri(`Invalid hostname on line ${line}.`, `第 ${line} 行域名无效。`, `第 ${line} 行網域無效。`);
+        } else if (error === 'HTTPS root certificate is unavailable') {
+          this.httpsPathsFeedback = this.tri('Export and install the root certificate first.',
+            '请先导出并安装根证书。', '請先匯出並安裝根憑證。');
+        } else {
+          this.httpsPathsFeedback = this.tri(`Could not enable the HTTPS proxy. ${error}`,
+            `无法启用 HTTPS 代理。 ${error}`, `無法啟用 HTTPS 代理。 ${error}`);
+        }
+        return false;
+      }
+    }
+    const previousRules = this.httpsPaths;
+    const previousEnabled = this.httpsPathsEnabled;
+    this.httpsPaths = domains;
+    this.httpsPathsEnabled = enabled;
+    if (!this.savePersistState(true) || !this.writeAppSplitFile()) {
+      this.httpsPaths = previousRules;
+      this.httpsPathsEnabled = previousEnabled;
+      this.savePersistState(true);
+      this.httpsPathsFeedback = this.tri('Could not save HTTPS settings.', '无法保存 HTTPS 设置。', '無法儲存 HTTPS 設定。');
+      return false;
+    }
+    return true;
+  }
+
+  private async exportHTTPSCertificate(): Promise<void> {
+    if (this.httpsCertificateExporting) {
+      return;
+    }
+    this.httpsCertificateExporting = true;
+    this.httpsPathsFeedback = '';
+    try {
+      const certificate: string = vpnclientbridge.httpsPathsCertificate(`${this.getHostContext().filesDir}/${VPN_DIR_NAME}`);
+      if (!certificate.startsWith('-----BEGIN CERTIFICATE-----')) {
+        this.httpsPathsFeedback = this.tri(`Could not generate the root certificate. ${certificate}`,
+          `无法生成根证书。 ${certificate}`, `無法產生根憑證。 ${certificate}`);
+        return;
+      }
+      const name = await this.exportTextToDownloadDirectory('Home_Cloud_Shield_CA', 'pem', certificate);
+      this.httpsPathsFeedback = name === undefined ? this.exportCanceledMessage() : this.exportSuccessMessage(name);
+    } catch (_) {
+      this.httpsPathsFeedback = this.tri('Could not export the root certificate.', '无法导出根证书。', '無法匯出根憑證。');
+    } finally {
+      this.httpsCertificateExporting = false;
+    }
   }
 
   private setAppSplitMode(mode: AppSplitMode): void {
@@ -9946,6 +10124,142 @@ struct Index {
   }
 
   @Builder
+  private HTTPSCloseButton(onTap: () => void) {
+    Button() {
+      SymbolGlyph($r('sys.symbol.xmark'))
+        .fontSize(18)
+        .fontColor([this.primaryTextColor()])
+    }
+    .type(ButtonType.Circle)
+    .width(40)
+    .height(40)
+    .backgroundColor(this.softPanelTone())
+    .accessibilityText(this.tri('Close', '关闭', '關閉'))
+    .onClick(onTap)
+  }
+
+  @Builder
+  private HTTPSDomainsSheet() {
+    Column({ space: 14 }) {
+      Row({ space: 8 }) {
+        Text(this.httpsDomainsLabel())
+          .fontSize(20)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.primaryTextColor())
+          .layoutWeight(1)
+        this.SectionActionButton(this.tri('Done', '完成', '完成'),
+          this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => this.saveHTTPSDomains())
+        this.HTTPSCloseButton(() => { this.showHTTPSDomains = false; })
+      }
+      .width('100%')
+      Text(this.httpsPathsFeedback.length > 0 ? this.httpsPathsFeedback :
+        this.tri('Enter one exact hostname per line. Leave blank to record HTTPS requests across hostnames for the selected apps.',
+          '每行填写一个精确域名。留空时，记录所选应用访问各域名的 HTTPS 请求。',
+          '每行填寫一個精確網域。留空時，記錄所選應用程式存取各網域的 HTTPS 請求。'))
+        .width('100%')
+        .fontSize(13)
+        .fontColor(this.httpsPathsFeedback.length > 0 ?
+          (this.isDarkModeActive() ? '#FFABAB' : '#A52C23') : this.secondaryTextColor())
+      TextArea({ text: this.httpsDomainDraft, placeholder: 'www.example.com' })
+        .width('100%')
+        .height(132)
+        .fontSize(14)
+        .maxLength(APP_TUNNEL_RULES_MAX_LENGTH)
+        .borderRadius(14)
+        .backgroundColor(this.sheetInputSurfaceTone())
+        .border({ width: 1, color: this.sheetBorderTone() })
+        .onChange((value: string) => {
+          this.httpsDomainDraft = value;
+          this.httpsPathsFeedback = '';
+        })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: 18, right: 18, top: 18, bottom: Math.max(18, this.avoidPaddingBottom + 12) })
+  }
+
+  @Builder
+  private HTTPSPathsCard() {
+    Column({ space: 10 }) {
+      Row({ space: 12 }) {
+        Text(this.httpsProxyTitle())
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.primaryTextColor())
+          .layoutWeight(1)
+        ForEach([this.httpsProxySwitchRevision], () => {
+          Toggle({ type: ToggleType.Switch, isOn: this.httpsPathsEnabled })
+            .accessibilityText(this.httpsProxyTitle())
+            .onChange((enabled: boolean) => this.changeHTTPSProxy(enabled))
+        }, (revision: number) => revision.toString())
+      }
+      .width('100%')
+      if (!this.showHTTPSDomains && (this.httpsPathsFeedback.length > 0 || this.httpsProxySetupHint().length > 0)) {
+        Text(this.httpsPathsFeedback.length > 0 ? this.httpsPathsFeedback : this.httpsProxySetupHint())
+          .fontSize(12)
+          .fontColor(this.secondaryTextColor())
+      }
+      Text(this.tri('Install the user CA', '安装用户 CA', '安裝使用者 CA'))
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.primaryTextColor())
+      Text(this.tri(
+        '1. Tap Export root certificate to save the PEM file to Downloads.\n' +
+        '2. In system Settings, search for Certificates and credentials. Open Install from storage → CA certificate, select the Home_Cloud_Shield_CA PEM file in Downloads, and confirm.\n' +
+        '3. Return here, select the apps, and turn on the HTTPS proxy. View recent HTTP(S) requests on Home.',
+        '1. 点击「导出根证书」，将 PEM 文件保存到下载目录。\n' +
+        '2. 在手机系统设置中搜索「证书与凭据」，进入「从存储设备安装 → CA 证书」，选择下载目录里的 Home_Cloud_Shield_CA 开头的 PEM 文件并确认安装。\n' +
+        '3. 返回此页，选好应用，再打开代理 HTTPS 开关。回到首页查看「最近 HTTP(S) 请求」。',
+        '1. 點選「匯出根憑證」，將 PEM 檔案儲存到下載目錄。\n' +
+        '2. 在手機系統設定中搜尋「憑證與憑據」，進入「從儲存裝置安裝 → CA 憑證」，選擇下載目錄中以 Home_Cloud_Shield_CA 開頭的 PEM 檔案並確認安裝。\n' +
+        '3. 回到此頁，選好應用程式，再開啟代理 HTTPS 開關。回到首頁查看「最近 HTTP(S) 請求」。'))
+        .fontSize(12)
+        .fontColor(this.secondaryTextColor())
+      Button(this.tri('Export root certificate', '导出根证书', '匯出根憑證'))
+        .enabled(!this.httpsCertificateExporting)
+        .onClick(() => this.exportHTTPSCertificate())
+      Row({ space: 8 }) {
+        Text(this.httpsDomainsLabel())
+          .layoutWeight(1)
+          .fontSize(14)
+          .fontColor(this.primaryTextColor())
+          .fontWeight(FontWeight.Medium)
+        Text(this.httpsDomainSummary())
+          .fontSize(13)
+          .fontColor(this.secondaryTextColor())
+        SymbolGlyph($r('sys.symbol.chevron_right'))
+          .fontSize(12)
+          .fontColor([this.mutedTextColor()])
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 48 })
+      .padding({ left: 12, right: 12 })
+      .borderRadius(12)
+      .backgroundColor(this.softPanelTone())
+      .onClick(() => this.openHTTPSDomains())
+      Text(this.tri(
+        'Manage path rules in Configuration → Custom rules. Query parameters are omitted from logs. HTTP/3 passes through.',
+        '路径规则在「配置 → 自定义规则」管理。日志省略查询参数，HTTP/3 直接转发。',
+        '路徑規則在「設定 → 自訂規則」管理。日誌省略查詢參數，HTTP/3 直接轉送。'))
+        .fontSize(12)
+        .fontColor(this.secondaryTextColor())
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding(14)
+    .borderRadius(18)
+    .backgroundColor(this.elevatedSurfaceTone())
+    .border({ width: 1, color: this.cardBorderTone() })
+    .bindSheet(this.showHTTPSDomains, this.HTTPSDomainsSheet(), {
+      height: SheetSize.MEDIUM, backgroundColor: this.sheetSurfaceTone(), showClose: false,
+      onDisappear: () => {
+        this.showHTTPSDomains = false;
+        this.httpsPathsFeedback = '';
+      }
+    })
+  }
+
+  @Builder
   private AppSplitPage() {
     Scroll(this.appSplitScroller) {
       Column({ space: 14 }) {
@@ -10029,6 +10343,7 @@ struct Index {
           this.AppSplitDnsAllowlistCard()
           if (this.appTunnelEnabled && this.appTunnelAvailable) {
             this.AppTunnelRulesCard()
+            this.HTTPSPathsCard()
           }
         }
       }
@@ -10309,30 +10624,36 @@ struct Index {
   private DnsRequestsCard() {
     Column({ space: 10 }) {
       Row() {
-        Text(this.t('recentDnsRequests'))
-          .fontSize(18)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.primaryTextColor())
-        Blank()
-        Text(this.t('clickToExpand'))
+        Column({ space: 3 }) {
+          Text(this.t('recentDnsRequests'))
+            .fontSize(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.primaryTextColor())
+          Text(this.tri(`${this.querySummary.total} requests`, `共 ${this.querySummary.total} 条`, `共 ${this.querySummary.total} 筆`))
+            .fontSize(12)
+            .fontColor(this.mutedTextColor())
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(13)
-          .fontColor(this.accentBlueTone())
+          .fontColor([this.secondaryTextColor()])
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
+      .onClick(() => this.openDnsSheetWithFilter('all'))
 
-      Row({ space: 6 }) {
-        Text(`${this.querySummary.total}`)
-          .fontSize(34)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(this.primaryTextColor())
-        Text(this.t('lines'))
-          .fontSize(14)
-          .fontColor(this.secondaryTextColor())
-          .padding({ bottom: 6 })
+      Row({ space: 8 }) {
+        Row() {
+          this.RequestActivityBadge(false, 'dns')
+        }
+        .onClick(() => this.openDnsSheetWithFilter('allowed'))
+        Row() {
+          this.RequestActivityBadge(true, 'dns')
+        }
+        .onClick(() => this.openDnsSheetWithFilter('blocked'))
       }
       .width('100%')
-      .alignItems(VerticalAlign.Bottom)
 
       Text(`${this.t('dnsTraffic')}: ${this.formatBytes(this.querySummary.totalDnsBytes)} (${this.t('requestBytes')} ${this.formatBytes(this.querySummary.requestBytes)} / ${this.t('responseBytes')} ${this.formatBytes(this.querySummary.responseBytes)})`)
         .fontSize(12)
@@ -10340,6 +10661,7 @@ struct Index {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
+        .onClick(() => this.openDnsSheetWithFilter('all'))
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -10347,10 +10669,229 @@ struct Index {
     .backgroundColor(this.cardSurfaceTone())
     .borderRadius(20)
     .shadow({ radius: 14, color: this.cardShadowTone() })
-    .onClick(() => {
-      // Expanding from the "recent DNS requests" card always lands on the
-      // "All" tab (the Allowed/Blocked cards above jump to their own tab).
-      this.openDnsSheetWithFilter('all');
+  }
+
+  private httpsProxyConfigured(): boolean {
+    return this.httpsPathsEnabled && this.appTunnelEnabled && this.appTunnelAvailable &&
+      !this.proxyModeEnabled && this.appSplitMode === 'only' && this.appSplitEnabledBundles().length > 0;
+  }
+
+  private showHTTPSProxyLocation(): void {
+    this.getUIContext().showAlertDialog({
+      title: this.httpsProxyTitle(),
+      message: this.tri(
+        'Go to Me → Protection settings → Network routing. Switch to VPN mode and enable Full VPN, then choose an app under Per-app routing → Only proxy and enable HTTPS proxy.',
+        '在「我的 → 防护设置 → 网络接管」切到 VPN 模式并开启全量 VPN，再进入「分应用代理 → 仅代理」，选择应用后开启代理 HTTPS。',
+        '在「我的 → 防護設定 → 網路接管」切到 VPN 模式並開啟全量 VPN，再進入「分應用代理 → 僅代理」，選擇應用程式後開啟代理 HTTPS。'),
+      buttons: [
+        { value: this.t('cancel'), action: () => {} },
+        {
+          value: this.tri('Go to settings', '前往设置', '前往設定'),
+          action: () => {
+            const page: string = this.proxyModeEnabled || !this.appTunnelEnabled || !this.appTunnelAvailable ?
+              ME_PAGE_NETWORK : ME_PAGE_APP_SPLIT;
+            this.currentTab = 2;
+            const pages: string[] = this.meStack.getAllPathName();
+            if (pages[pages.length - 1] !== page) {
+              this.meStack.pushPathByName(page, null);
+            }
+            this.savePersistState();
+          }
+        }
+      ]
+    });
+  }
+
+  private networkActivityTitle(): string {
+    return this.tri('Recent HTTP(S) requests', '最近 HTTP(S) 请求', '最近 HTTP(S) 請求');
+  }
+
+  private networkActivityCountLabel(): string {
+    const count: number = this.recentNetworkRequests.length;
+    return this.tri(`Latest ${count} requests`, `最近 ${count} 条`, `最近 ${count} 筆`);
+  }
+
+  private networkActivityCount(blocked: boolean): number {
+    return this.recentNetworkRequests.filter((item: NetworkRequestActivity) => item.blocked === blocked).length;
+  }
+
+  private requestActivityBadgeText(blocked: boolean, source: string): string {
+    const label: string = this.t(blocked ? 'blockedTag' : 'allowedTag');
+    if (source === 'dns') {
+      return `${label} ${blocked ? this.displayBlocked() : this.displayAllowed()}`;
+    }
+    if (source === 'network') {
+      return `${label} ${this.networkActivityCount(blocked)}`;
+    }
+    return label;
+  }
+
+  @Builder
+  private RequestActivityBadge(blocked: boolean, source: 'dns' | 'network' | 'entry') {
+    Text(this.requestActivityBadgeText(blocked, source))
+      .fontSize(11)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.queryActionBadgeTextTone(blocked ? 'blocked' : 'allowed'))
+      .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+      .backgroundColor(this.queryActionBadgeSurfaceTone(blocked ? 'blocked' : 'allowed'))
+      .border({ width: 1, color: this.queryActionBadgeBorderTone(blocked ? 'blocked' : 'allowed') })
+      .borderRadius(10)
+  }
+
+  @Builder
+  private NetworkActivityEntry(item: NetworkRequestActivity) {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Text(item.method)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.primaryTextColor())
+        Text(this.formatQueryTimestamp(item.ts))
+          .fontSize(12)
+          .fontColor(this.mutedTextColor())
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        this.RequestActivityBadge(item.blocked, 'entry')
+      }
+      .width('100%')
+      Text(item.url)
+        .width('100%')
+        .fontSize(14)
+        .fontColor(this.primaryTextColor())
+        .wordBreak(WordBreak.BREAK_ALL)
+        .textSelectable(TextSelectableMode.SELECTABLE_UNFOCUSABLE)
+      if (item.https) {
+        Row() {
+          Blank()
+          this.SectionActionButton(item.blocked ? this.tri('Allow path', '放行路径', '允許路徑') :
+            this.tri('Block path', '拦截路径', '封鎖路徑'),
+            this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => this.saveHTTPSActivityRule(item.url, item.blocked))
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private NetworkActivitySheet() {
+    Column({ space: 14 }) {
+      Row({ space: 12 }) {
+        Column({ space: 4 }) {
+          Text(this.networkActivityTitle())
+            .fontSize(22)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.primaryTextColor())
+          Text(this.networkActivityCountLabel())
+            .fontSize(12)
+            .fontColor(this.mutedTextColor())
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        this.HTTPSCloseButton(() => { this.showNetworkActivity = false; })
+      }
+      .width('100%')
+      if (this.recentNetworkRequests.length === 0) {
+        Text(this.tri('No HTTP(S) requests yet. Use a selected app with Full VPN running.',
+          '暂无 HTTP(S) 请求。开启全量 VPN 后，在「仅代理」中使用所选应用。',
+          '暫無 HTTP(S) 請求。開啟全量 VPN 後，在「僅代理」中使用所選應用程式。'))
+          .width('100%')
+          .fontSize(14)
+          .fontColor(this.secondaryTextColor())
+      }
+      List({ space: 10 }) {
+        ForEach(this.recentNetworkRequests, (item: NetworkRequestActivity) => {
+          ListItem() {
+            Column() {
+              this.NetworkActivityEntry(item)
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(18)
+            .backgroundColor(this.sheetSecondarySurfaceTone())
+            .border({ width: 1, color: this.sheetBorderTone() })
+          }
+        }, (item: NetworkRequestActivity) => item.key)
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Auto)
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 18, right: 18, top: 18, bottom: Math.max(18, this.avoidPaddingBottom + 12) })
+  }
+
+  @Builder
+  private NetworkActivityCard() {
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        this.MeLinkIcon($r('sys.symbol.lock_shield'))
+        Column({ space: 3 }) {
+          Text(this.networkActivityTitle())
+            .fontSize(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.primaryTextColor())
+          Text(this.recentNetworkRequests.length === 0 ?
+            this.tri('No HTTP(S) requests yet', '暂无 HTTP(S) 请求', '暫無 HTTP(S) 請求') :
+            this.networkActivityCountLabel())
+            .fontSize(12)
+            .fontColor(this.mutedTextColor())
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right'))
+          .fontSize(13)
+          .fontColor([this.secondaryTextColor()])
+      }
+      .width('100%')
+      .onClick(() => { this.showNetworkActivity = true; })
+      Row({ space: 8 }) {
+        if (this.recentNetworkRequests.length > 0) {
+          this.RequestActivityBadge(false, 'network')
+          this.RequestActivityBadge(true, 'network')
+        }
+        Blank()
+        Button(this.httpsProxyConfigured() ? this.tri('HTTPS on', 'HTTPS 代理已开启', 'HTTPS 代理已開啟') :
+          this.tri('HTTPS off', 'HTTPS 代理已关闭', 'HTTPS 代理已關閉'))
+          .height(32)
+          .fontSize(12)
+          .padding({ left: 10, right: 10 })
+          .backgroundColor(this.httpsProxyConfigured() ? this.softGreenTone() : this.softPanelTone())
+          .fontColor(this.httpsProxyConfigured() ? this.accentGreenTone() : this.secondaryTextColor())
+          .borderRadius(12)
+          .onClick(() => this.showHTTPSProxyLocation())
+      }
+      .width('100%')
+      if (this.recentNetworkRequests.length > 0) {
+        Divider().color(this.cardBorderTone())
+        Row({ space: 8 }) {
+          Text(this.recentNetworkRequests[0].method)
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.secondaryTextColor())
+          Text(this.recentNetworkRequests[0].url)
+            .fontSize(13)
+            .fontColor(this.primaryTextColor())
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .onClick(() => { this.showNetworkActivity = true; })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding(18)
+    .borderRadius(20)
+    .backgroundColor(this.cardSurfaceTone())
+    .shadow({ radius: 14, color: this.cardShadowTone() })
+    .bindSheet(this.showNetworkActivity, this.NetworkActivitySheet(), {
+      height: '92%', backgroundColor: this.sheetSurfaceTone(), showClose: false,
+      onDisappear: () => { this.showNetworkActivity = false; }
     })
   }
 
@@ -10578,51 +11119,7 @@ struct Index {
         .border({ width: 1, color: this.cardBorderTone() })
         .shadow({ radius: 18, color: this.cardShadowTone() })
 
-        // ===== Quick stats: allowed / blocked =====
-        Row({ space: 12 }) {
-          Column({ space: 4 }) {
-            Text(`${this.displayAllowed()}`)
-              .fontSize(26)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.accentGreenTone())
-              .width('100%')
-            Text(this.t('allowed'))
-              .fontSize(13)
-              .fontColor(this.secondaryTextColor())
-              .width('100%')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          .padding({ left: 18, right: 18, top: 16, bottom: 16 })
-          .backgroundColor(this.cardSurfaceTone())
-          .borderRadius(18)
-          .shadow({ radius: 14, color: this.cardShadowTone() })
-          .onClick(() => {
-            this.openDnsSheetWithFilter('allowed');
-          })
-
-          Column({ space: 4 }) {
-            Text(`${this.displayBlocked()}`)
-              .fontSize(26)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.isDarkModeActive() ? '#FF8A8A' : '#D14343')
-              .width('100%')
-            Text(this.t('blocked'))
-              .fontSize(13)
-              .fontColor(this.secondaryTextColor())
-              .width('100%')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          .padding({ left: 18, right: 18, top: 16, bottom: 16 })
-          .backgroundColor(this.cardSurfaceTone())
-          .borderRadius(18)
-          .shadow({ radius: 14, color: this.cardShadowTone() })
-          .onClick(() => {
-            this.openDnsSheetWithFilter('blocked');
-          })
-        }
-        .width('100%')
+        this.NetworkActivityCard()
 
         if (this.useSidebarLayout() && this.windowWidthVp >= 880) {
           Row({ space: 12 }) {
@@ -10642,9 +11139,7 @@ struct Index {
       .alignItems(HorizontalAlign.Start)
       .padding({ left: this.contentSideInset(), right: this.contentSideInset(), top: 8,
         bottom: this.contentBottomInset() })
-      // Bound on the shared parent (ancestor of the Allowed/Blocked cards and the
-      // recent-requests card) so any of them opens it reliably — a cross-component
-      // bindSheet anchored on one sibling card was flaky when triggered from another.
+      // The DNS title and status badges share the same filtered request sheet.
       .bindSheet(this.showDnsSheet, this.DnsRequestsSheet(), {
         height: '92%',
         backgroundColor: this.sheetSurfaceTone(),
@@ -11018,6 +11513,15 @@ struct Index {
         if (this.configOnlineTab) {
           this.ConfigOnlineSections()
         } else {
+          if (this.httpsPathsEnabled) {
+            Text(this.tri(
+              'Add a full HTTPS URL in the rule editor to match its exact path in proxied requests.',
+              '在规则编辑器输入完整的 HTTPS URL，可对经过 HTTPS 代理的请求按精确路径匹配。',
+              '在規則編輯器輸入完整的 HTTPS URL，可對經過 HTTPS 代理的請求按精確路徑比對。'))
+              .width('100%')
+              .fontSize(13)
+              .fontColor(this.secondaryTextColor())
+          }
           this.ConfigRuleSections()
         }
       }
@@ -12655,7 +13159,8 @@ struct Index {
   @Builder
   private RuleVisualInput() {
     Column({ space: 8 }) {
-      Text(this.t(this.ruleComposerFieldLabel()))
+      Text(this.ruleComposerFieldLabel() === 'ruleDomainField' ?
+        this.tri('Domain or HTTPS URL', '域名或 HTTPS URL', '網域或 HTTPS URL') : this.t(this.ruleComposerFieldLabel()))
         .fontSize(14)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.primaryTextColor())
@@ -12681,7 +13186,15 @@ struct Index {
   @Builder
   private RuleVisualOptions() {
     Column({ space: 9 }) {
-      if (this.ruleComposerTemplate === undefined) {
+      if (this.ruleComposerTemplate === undefined && this.ruleComposerHasHTTPSURL()) {
+        if (!this.builtInRuleEditorActive()) {
+          this.RuleActionOptions()
+        }
+        Text(this.tri('Matches the exact path in requests handled by the HTTPS proxy.',
+          '匹配经过 HTTPS 代理的请求的精确路径。', '比對經過 HTTPS 代理的請求的精確路徑。'))
+          .fontSize(12)
+          .fontColor(this.secondaryTextColor())
+      } else if (this.ruleComposerTemplate === undefined) {
         if (!this.builtInRuleEditorActive() || this.ruleComposerImageOnly) {
           this.RuleImageConditionOptions()
         }
@@ -12766,27 +13279,36 @@ struct Index {
   }
 
   @Builder
+  private RuleActionOptions() {
+    Column({ space: 9 }) {
+      Text(this.t('ruleActionField'))
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.primaryTextColor())
+      Row({ space: 4 }) {
+        this.RuleEditorChoice(this.t('addBlockRuleAction'), () => !this.ruleComposerAllow, () => {
+          this.ruleComposerAllow = false;
+          this.ruleComposerError = '';
+        })
+        this.RuleEditorChoice(this.t('addAllowRuleAction'), () => this.ruleComposerAllow, () => {
+          this.ruleComposerAllow = true;
+          this.ruleComposerError = '';
+        })
+      }
+      .width('100%')
+      .padding(4)
+      .backgroundColor(this.softPanelTone())
+      .borderRadius(13)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private RuleStandardOptions() {
     Column({ space: 9 }) {
       if (!this.builtInRuleEditorActive()) {
-        Text(this.t('ruleActionField'))
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.primaryTextColor())
-        Row({ space: 4 }) {
-          this.RuleEditorChoice(this.t('addBlockRuleAction'), () => !this.ruleComposerAllow, () => {
-            this.ruleComposerAllow = false;
-            this.ruleComposerError = '';
-          })
-          this.RuleEditorChoice(this.t('addAllowRuleAction'), () => this.ruleComposerAllow, () => {
-            this.ruleComposerAllow = true;
-            this.ruleComposerError = '';
-          })
-        }
-        .width('100%')
-        .padding(4)
-        .backgroundColor(this.softPanelTone())
-        .borderRadius(13)
+        this.RuleActionOptions()
       }
       Text(this.t('ruleMatchScope'))
         .fontSize(14)

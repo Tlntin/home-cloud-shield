@@ -5,9 +5,13 @@
 //   - 'only':   only listed apps go through the tun (everything else bypasses).
 // Only meaningful in VPN mode — the DNS-proxy mode never creates a tun.
 
+import { certificateManager } from '@kit.DeviceCertificateKit';
+
 export type AppSplitMode = 'off' | 'bypass' | 'only';
 export const APP_TUNNEL_LOG_FILE = 'app_connections.log';
 export const APP_TUNNEL_RULES_MAX_LENGTH = 16384;
+// An empty bridge value disables HTTPS proxying. Only an enabled proxy passes this marker.
+export const HTTPS_ALL_HOSTS = '*';
 
 export interface AppSplitEntry {
   bundle: string;
@@ -20,6 +24,15 @@ export interface AppSplitFile {
   bundles: string[];
   dnsAllowlist?: string[];
   tunnelRules?: string;
+  httpsPaths?: string;
+}
+
+export function httpsSystemRootsPath(): string {
+  try {
+    return certificateManager.getCertificateStorePath({ certType: certificateManager.CertType.CA_CERT_SYSTEM });
+  } catch (_) {
+    return '';
+  }
 }
 
 export function parseAppSplitDnsAllowlist(text: string): string[] | undefined {

@@ -8,6 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -78,7 +81,7 @@ func TestImageRelay(t *testing.T) {
 			client, remote := &fakeImageConn{}, &fakeImageConn{}
 			in := bufio.NewReaderSize(strings.NewReader(tt.request), 32768)
 			out := bufio.NewReaderSize(strings.NewReader(tt.response), 32768)
-			if !relayImageHTTP(client, remote, in, out) {
+			if !relayPlainHTTP(client, remote, in, out, func(*http.Request, bool) {}) {
 				io.Copy(remote, in)
 				io.Copy(client, out)
 			}
@@ -108,7 +111,7 @@ func TestImageFragmentsAndReload(t *testing.T) {
 	}
 	done := make(chan bool, 1)
 	go func() {
-		done <- relayImageHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote))
+		done <- relayPlainHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote), func(*http.Request, bool) {})
 	}()
 	const get = "GET /asset HTTP/1.1\r\nHost: a.test\r\n\r\n"
 	const reply = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\npic"
@@ -137,6 +140,59 @@ func TestImageFragmentsAndReload(t *testing.T) {
 	}
 	if !<-done {
 		t.Fatal("unexpected relay fallback")
+	}
+}
+
+func TestPlainHTTPActivity(t *testing.T) {
+	const fetch = "GET /feed?token=secret HTTP/1.1\r\nHost: Example.test:80\r\nCookie: session=secret\r\n\r\n"
+	const send = "POST /submit?token=secret HTTP/1.1\r\nHost: Example.test:80\r\nContent-Length: 6\r\n\r\nsecret"
+	const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+	const binary = "\x16\x03\x03\x00\x01"
+	activeImages.Store(nil)
+	for _, tc := range []struct {
+		name, request, response string
+		activity                []string
+	}{
+		{"keep_alive", fetch + fetch, reply + reply, []string{"GET example.test:80/feed", "GET example.test:80/feed"}},
+		{"request_body", send, reply, []string{"POST example.test:80/submit"}},
+		{"binary", binary, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "tunnel.log")
+			if err := os.WriteFile(logPath, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			tunnel := &appTunnel{logPath: logPath}
+			client, remote := &fakeImageConn{}, &fakeImageConn{}
+			in := bufio.NewReader(strings.NewReader(tc.request))
+			out := bufio.NewReader(strings.NewReader(tc.response))
+			dst := netip.MustParseAddrPort("192.0.2.1:80")
+			if !relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool) {
+				tunnel.recordPlainHTTP(req, dst, blocked)
+			}) {
+				io.Copy(remote, in)
+				io.Copy(client, out)
+			}
+			if client.String() != tc.response || remote.String() != tc.request {
+				t.Fatal("observing HTTP changed the request or response bytes")
+			}
+			logged, err := os.ReadFile(logPath)
+			if err != nil || strings.Contains(string(logged), "secret") {
+				t.Fatalf("unexpected activity log: %q (%v)", logged, err)
+			}
+			lines := strings.Split(strings.TrimSuffix(string(logged), "\n"), "\n")
+			if len(tc.activity) == 0 && len(logged) == 0 {
+				return
+			}
+			if len(lines) != len(tc.activity) {
+				t.Fatalf("unexpected request count in activity log: %q", logged)
+			}
+			for i, message := range tc.activity {
+				if !strings.HasSuffix(lines[i], "\tHTTP\tallowed\t192.0.2.1:80\t"+message) {
+					t.Fatalf("unexpected activity row: %q", lines[i])
+				}
+			}
+		})
 	}
 }
 

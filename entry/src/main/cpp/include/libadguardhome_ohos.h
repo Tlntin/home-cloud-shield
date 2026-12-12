@@ -106,6 +106,10 @@ extern char* ShieldTunnelValidateRules(char* rules);
 // newline. A failed start returns an error message with no newline.
 //
 extern char* ShieldTunnelStart(char* rules, char* logPath, int dnsPort, int blockIPv6);
+extern char* ShieldTunnelStartHTTPS(char* rules, char* logPath, int dnsPort, int blockIPv6, char* paths, char* systemRoots);
+extern char* ShieldTunnelValidateHTTPS(char* paths, char* logPath, char* systemRoots);
+extern char* ShieldTunnelHTTPSCertificate(char* directory);
+extern char* ShieldTunnelSetHTTPSURLRules(char* path);
 extern void ShieldTunnelStop();
 extern uintptr_t ShieldRulesOpen(char* path, int allowlist, char** errText);
 extern void ShieldRulesClose(uintptr_t id);

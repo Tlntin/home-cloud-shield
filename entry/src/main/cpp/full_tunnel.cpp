@@ -32,6 +32,12 @@ struct TunnelCore {
         relay ? reinterpret_cast<decltype(stopRelay)>(dlsym(relay, "ShieldTunnelStop")) : nullptr;
     char *(*validateRules)(char *) =
         relay ? reinterpret_cast<decltype(validateRules)>(dlsym(relay, "ShieldTunnelValidateRules")) : nullptr;
+    char *(*startHTTPSRelay)(char *, char *, int, int, char *, char *) =
+        relay ? reinterpret_cast<decltype(startHTTPSRelay)>(dlsym(relay, "ShieldTunnelStartHTTPS")) : nullptr;
+    char *(*validateHTTPS)(char *, char *, char *) =
+        relay ? reinterpret_cast<decltype(validateHTTPS)>(dlsym(relay, "ShieldTunnelValidateHTTPS")) : nullptr;
+    char *(*httpsCertificate)(char *) =
+        relay ? reinterpret_cast<decltype(httpsCertificate)>(dlsym(relay, "ShieldTunnelHTTPSCertificate")) : nullptr;
 };
 
 const TunnelCore &Core()
@@ -86,20 +92,43 @@ std::string ValidateFullTunnelRules(const std::string &rules)
     return TakeGoString(Core().validateRules(const_cast<char *>(rules.c_str())));
 }
 
+std::string ValidateHTTPSPaths(const std::string &rules, const std::string &logPath, const std::string &systemRoots)
+{
+    const auto &core = Core();
+    return core.validateHTTPS ? TakeGoString(core.validateHTTPS(const_cast<char *>(rules.c_str()),
+        const_cast<char *>(logPath.c_str()), const_cast<char *>(systemRoots.c_str()))) :
+        "HTTPS inspection is unavailable in this build.";
+}
+
+std::string HTTPSPathsCertificate(const std::string &directory)
+{
+    const auto &core = Core();
+    return core.httpsCertificate ? TakeGoString(core.httpsCertificate(const_cast<char *>(directory.c_str()))) :
+        "HTTPS inspection is unavailable in this build.";
+}
+
 std::string StartFullTunnel(int fd, const std::string &ipv4, const std::string &ipv6,
-    uint16_t dnsPort, bool blockIPv6, const std::string &rules, const std::string &logPath)
+    uint16_t dnsPort, bool blockIPv6, const std::string &rules, const std::string &logPath,
+    const std::string &httpsPaths, const std::string &systemRoots)
 {
     std::lock_guard<std::mutex> control(controlMutex);
     if (!FullTunnelAvailable() || worker.joinable()) {
         return "The app tunnel core is unavailable or already running.";
     }
+    const auto &core = Core();
+    if (!httpsPaths.empty() && !core.startHTTPSRelay) {
+        return "HTTPS inspection is unavailable in this build.";
+    }
     const int ownedFd = dup(fd);
     if (ownedFd < 0) {
         return "Could not duplicate the app tunnel file descriptor.";
     }
-    const auto &core = Core();
-    const std::string relay = TakeGoString(core.startRelay(const_cast<char *>(rules.c_str()),
-        const_cast<char *>(logPath.c_str()), dnsPort, blockIPv6 ? 1 : 0));
+    char *relayRules = const_cast<char *>(rules.c_str());
+    char *relayLog = const_cast<char *>(logPath.c_str());
+    const int block = blockIPv6 ? 1 : 0;
+    const std::string relay = TakeGoString(httpsPaths.empty() ? core.startRelay(relayRules, relayLog, dnsPort, block) :
+        core.startHTTPSRelay(relayRules, relayLog, dnsPort, block, const_cast<char *>(httpsPaths.c_str()),
+            const_cast<char *>(systemRoots.c_str())));
     const auto separator = relay.find('\n');
     if (separator == std::string::npos) {
         close(ownedFd);

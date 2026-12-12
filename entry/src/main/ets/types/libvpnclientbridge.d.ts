@@ -55,9 +55,12 @@ declare module 'libvpnclientbridge.so' {
   ): string | undefined;
   export function startAppTunnel(
     fd: number, ipv4: string, ipv6: string, dnsPort: number, blockIpv6: boolean, rules: string, logPath: string,
-    imageRulesPath: string
+    imageRulesPath: string, httpsPaths?: string, systemRoots?: string
   ): string | undefined;
   export function validateAppTunnelRules(rules: string): string | undefined;
+  export function validateHTTPSPaths(rules: string, logPath?: string, systemRoots?: string): string | undefined;
+  export function httpsPathsCertificate(directory: string): string;
+  export function reloadHTTPSURLRules(path: string): string | undefined;
   export function appTunnelAvailable(): boolean;
   export function appTunnelRunning(): boolean;
   export function stopDnsFilter(): string | undefined;

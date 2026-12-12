@@ -2982,18 +2982,20 @@ napi_value JsStartLwDnsServer(napi_env env, napi_callback_info info)
 
 napi_value JsStartAppTunnel(napi_env env, napi_callback_info info)
 {
-    size_t argc = 8;
-    napi_value argv[8] {};
+    size_t argc = 10;
+    napi_value argv[10] {};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     int32_t fd = -1;
     int32_t dnsPort = 0;
     bool blockIPv6 = false;
-    std::string ipv4, ipv6, rules, logPath, imageRulesPath;
-    if (argc != 8 || !ReadArgInt32(env, argv[0], fd) || fd < 0 ||
+    std::string ipv4, ipv6, rules, logPath, imageRulesPath, httpsPaths, systemRoots;
+    if (argc < 8 || !ReadArgInt32(env, argv[0], fd) || fd < 0 ||
         !ReadArgString(env, argv[1], ipv4) || !ReadArgString(env, argv[2], ipv6) ||
         !ReadArgInt32(env, argv[3], dnsPort) || dnsPort < 1 || dnsPort > 65535 ||
         !ReadArgBool(env, argv[4], blockIPv6) || !ReadArgString(env, argv[5], rules) ||
-        !ReadArgString(env, argv[6], logPath) || logPath.empty() || !ReadArgString(env, argv[7], imageRulesPath)) {
+        !ReadArgString(env, argv[6], logPath) || logPath.empty() || !ReadArgString(env, argv[7], imageRulesPath) ||
+        (argc >= 9 && !ReadArgString(env, argv[8], httpsPaths)) ||
+        (argc >= 10 && !ReadArgString(env, argv[9], systemRoots))) {
         return MakeUtf8(env, "invalid app tunnel configuration");
     }
     if (char *err = ShieldTunnelSetImageRules(imageRulesPath.data())) {
@@ -3002,7 +3004,51 @@ napi_value JsStartAppTunnel(napi_env env, napi_callback_info info)
         return message;
     }
     return ReturnErrOrUndefined(env, StartFullTunnel(fd, ipv4, ipv6, static_cast<uint16_t>(dnsPort),
-        blockIPv6, rules, logPath));
+        blockIPv6, rules, logPath, httpsPaths, systemRoots));
+}
+
+napi_value JsValidateHTTPSPaths(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3] {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string rules, logPath, systemRoots;
+    if (argc < 1 || !ReadArgString(env, argv[0], rules) ||
+        (argc >= 2 && !ReadArgString(env, argv[1], logPath)) ||
+        (argc >= 3 && !ReadArgString(env, argv[2], systemRoots))) {
+        return MakeUtf8(env, "invalid HTTPS rule list");
+    }
+    return ReturnErrOrUndefined(env, ValidateHTTPSPaths(rules, logPath, systemRoots));
+}
+
+napi_value JsHTTPSPathsCertificate(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string directory;
+    if (argc != 1 || !ReadArgString(env, argv[0], directory) || directory.empty()) {
+        return MakeUtf8(env, "invalid certificate directory");
+    }
+    return MakeUtf8(env, HTTPSPathsCertificate(directory).c_str());
+}
+
+napi_value JsReloadHTTPSURLRules(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string path;
+    if (argc != 1 || !ReadArgString(env, argv[0], path)) {
+        return MakeUtf8(env, "invalid HTTPS rules file");
+    }
+    char *error = ShieldTunnelSetHTTPSURLRules(path.data());
+    if (!error) {
+        return ReturnErrOrUndefined(env, {});
+    }
+    napi_value result = MakeUtf8(env, error);
+    AdGuardHomeFreeCString(error);
+    return result;
 }
 
 napi_value JsValidateAppTunnelRules(napi_env env, napi_callback_info info)
@@ -3110,6 +3156,9 @@ napi_value Init(napi_env env, napi_value exports)
         {"startLwDnsServer", nullptr, JsStartLwDnsServer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startAppTunnel", nullptr, JsStartAppTunnel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"validateAppTunnelRules", nullptr, JsValidateAppTunnelRules, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"validateHTTPSPaths", nullptr, JsValidateHTTPSPaths, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"httpsPathsCertificate", nullptr, JsHTTPSPathsCertificate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"reloadHTTPSURLRules", nullptr, JsReloadHTTPSURLRules, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelAvailable", nullptr, JsAppTunnelAvailable, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelRunning", nullptr, JsAppTunnelRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopDnsFilter", nullptr, JsStopDnsFilter, nullptr, nullptr, nullptr, napi_default, nullptr},

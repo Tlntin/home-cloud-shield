@@ -4,7 +4,8 @@ import { fileIo } from '@kit.CoreFileKit';
 import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { notificationManager } from '@kit.NotificationKit';
-import { APP_TUNNEL_LOG_FILE, appSplitDnsAllowlistRules, AppSplitFile, parseAppSplitDnsAllowlist } from '../data/AppSplit';
+import { APP_TUNNEL_LOG_FILE, appSplitDnsAllowlistRules, AppSplitFile, httpsSystemRootsPath,
+  parseAppSplitDnsAllowlist } from '../data/AppSplit';
 import { aghSubscriptionId, seedAghSubscriptionCache } from '../data/SubscriptionCache';
 import { clearLogFile, DEFAULT_LOG_MAX_SIZE_MB, DEFAULT_LOG_RETENTION_DAYS, LOG_MAINTENANCE_INTERVAL_MS,
   maintainLogFiles } from '../data/LogRetention';
@@ -266,6 +267,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private appSplitBundles: string[] = [];
   private appSplitDnsAllowlist: string[] | undefined = undefined;
   private appTunnelRules: string | undefined = undefined;
+  private httpsPaths: string = '';
   private appSplitFilePath: string = '';
   private lastAppSplitSignature: string = '';
   // Set when app_split.json changed the effective lists; onNetworkChanged then
@@ -304,6 +306,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private lastRunning: boolean = false;
   private lastNote: string = 'DNS filter has not been started yet.';
   private lastRulesSignature: string = '';
+  private lastHTTPSRulesSignature: string = '';
   private lastUpstreamSignature: string = '';
   // Network-change watcher (Tier 2): when the underlying network switches, its
   // DNS servers change, so the per-resolver host routes baked into the tun at
@@ -565,6 +568,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     let bundles: string[] = [];
     let allowlist: string[] | undefined;
     let tunnelRules: string | undefined;
+    let httpsPaths: string = '';
     try {
       const cfg = JSON.parse(content) as AppSplitFile;
       mode = typeof cfg?.mode === 'string' ? cfg.mode : 'off';
@@ -573,9 +577,10 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         allowlist = parseAppSplitDnsAllowlist(cfg.dnsAllowlist.join('\n'));
       }
       tunnelRules = typeof cfg?.tunnelRules === 'string' ? cfg.tunnelRules : undefined;
+      httpsPaths = typeof cfg?.httpsPaths === 'string' ? cfg.httpsPaths : '';
     } catch (_) {
     }
-    this.applyAppSplit(mode, bundles, allowlist, tunnelRules);
+    this.applyAppSplit(mode, bundles, allowlist, tunnelRules, httpsPaths);
   }
 
   private parseBundleList(raw: string): string[] {
@@ -597,19 +602,25 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     return bundles.slice(0, APP_SPLIT_MAX_BUNDLES);
   }
 
-  private applyAppSplit(mode: string, bundles: string[], allowlist?: string[], tunnelRules?: string): void {
+  private applyAppSplit(mode: string, bundles: string[], allowlist?: string[], tunnelRules?: string,
+    httpsPaths: string = ''): void {
     this.appSplitBundles = bundles;
     // An empty list can't express either mode — 'only' with nothing trusted would
     // be meaningless — so fall back to whole-device filtering.
     this.appSplitMode = (mode === 'bypass' || mode === 'only') && bundles.length > 0 ? mode : 'off';
     this.appSplitDnsAllowlist = this.appSplitMode === 'only' ? allowlist : undefined;
     this.appTunnelRules = this.appSplitMode === 'only' ? tunnelRules : undefined;
+    this.httpsPaths = this.appTunnelRules === undefined ? '' : httpsPaths;
     hilog.info(DOMAIN, TAG, '==/vpn_ext/app_split/ mode=%{public}s count=%{public}d',
       this.appSplitMode, this.appSplitBundles.length);
   }
 
   private appSplitKey(): string {
-    return `${this.appSplitMode}|${this.appSplitBundles.join(',')}|${JSON.stringify(this.appSplitDnsAllowlist ?? null)}|${this.appTunnelRules ?? '<off>'}`;
+    const config: AppSplitFile = {
+      mode: this.appSplitMode, bundles: this.appSplitBundles, dnsAllowlist: this.appSplitDnsAllowlist,
+      tunnelRules: this.appTunnelRules, httpsPaths: this.httpsPaths
+    };
+    return JSON.stringify(config);
   }
 
   private appSplitFileSignature(): string {
@@ -791,6 +802,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     try {
       this.logVpnConfig();
       const tunnelRules: string | undefined = this.appTunnelRules;
+      const httpsPaths: string = this.httpsPaths;
       if (tunnelRules !== undefined && !vpnclientbridge.appTunnelAvailable()) {
         throw new Error('The app tunnel core is unavailable in this build.');
       }
@@ -905,9 +917,14 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       }
       if (tunnelRules !== undefined) {
         const logPath = `${this.context.filesDir}/${VPN_DIR_NAME}/${APP_TUNNEL_LOG_FILE}`;
+        const httpsRulesError = this.reloadHTTPSURLRules(true, httpsPaths);
+        if (httpsRulesError !== undefined) {
+          throw new Error(httpsRulesError);
+        }
         nativeError = vpnclientbridge.startAppTunnel(this.tunFd, TUN_ADDRESS_IP, TUN_ADDRESS_IPV6,
           AGH_DNS_PORT, this.blockIpv6Connections, tunnelRules, logPath,
-          this.appSplitDnsAllowlist === undefined ? this.rulesFilePath : '');
+          this.appSplitDnsAllowlist === undefined ? this.rulesFilePath : '', httpsPaths,
+          httpsPaths.length > 0 ? httpsSystemRootsPath() : '');
         if (nativeError !== undefined) {
           throw new Error(nativeError);
         }
@@ -1105,6 +1122,10 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         return;
       }
       this.checkRulesReload();
+      const httpsRulesError = this.reloadHTTPSURLRules(false, this.httpsPaths);
+      if (httpsRulesError !== undefined) {
+        this.appendDebugLog(`==/vpn_ext/https_rules_reload_error/ ${httpsRulesError}`);
+      }
       this.checkUpstreamReload();
       this.checkAppSplitReload();
       if (this.reconfiguring) {
@@ -1766,6 +1787,21 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
 
   // Apply rule edits live: when the UI rewrites the rules file, hot-swap the
   // running filter's rule set instead of forcing a full VPN restart.
+  private reloadHTTPSURLRules(force: boolean, paths: string): string | undefined {
+    if (paths.length === 0 && !force) {
+      return undefined;
+    }
+    const signature = paths.length > 0 ? this.rulesFileSignature() : '';
+    if (!force && signature === this.lastHTTPSRulesSignature) {
+      return undefined;
+    }
+    const error: string | undefined = vpnclientbridge.reloadHTTPSURLRules(paths.length > 0 ? this.rulesFilePath : '');
+    if (error === undefined) {
+      this.lastHTTPSRulesSignature = signature;
+    }
+    return error;
+  }
+
   private checkRulesReload(): void {
     // In full mode rules are baked into AdGuardHome.yaml at start; AdGuardHome
     // is not hot-reloaded here. Rule changes take effect on the next restart.
