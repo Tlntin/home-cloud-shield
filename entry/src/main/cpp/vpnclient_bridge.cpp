@@ -3077,6 +3077,23 @@ napi_value JsAppTunnelRunning(napi_env env, napi_callback_info)
     return value;
 }
 
+// Only the standalone loopback AGH instance is independent of the old TUN.
+napi_value JsDetachAppTunnel(napi_env env, napi_callback_info)
+{
+    bool standalone;
+    {
+        std::lock_guard<std::mutex> lock(g_state.mu);
+        standalone = g_state.running && g_state.fullMode && g_state.tunFd < 0;
+    }
+    const bool reusable = standalone && FullTunnelRunning();
+    if (reusable) {
+        StopFullTunnel();
+    }
+    napi_value value;
+    napi_get_boolean(env, reusable, &value);
+    return value;
+}
+
 napi_value JsStopDnsFilter(napi_env env, napi_callback_info info)
 {
     (void)info;
@@ -3161,6 +3178,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"reloadHTTPSURLRules", nullptr, JsReloadHTTPSURLRules, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelAvailable", nullptr, JsAppTunnelAvailable, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelRunning", nullptr, JsAppTunnelRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"detachAppTunnel", nullptr, JsDetachAppTunnel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopDnsFilter", nullptr, JsStopDnsFilter, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reloadDnsRules", nullptr, JsReloadDnsRules, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setUpstreamDns", nullptr, JsSetUpstreamDns, nullptr, nullptr, nullptr, napi_default, nullptr},

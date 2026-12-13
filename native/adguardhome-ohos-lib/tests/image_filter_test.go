@@ -183,6 +183,7 @@ func TestPlainHTTPActivity(t *testing.T) {
 			if client.String() != tc.response || remote.String() != tc.request {
 				t.Fatal("observing HTTP changed the request or response bytes")
 			}
+			tunnel.flushLog()
 			logged, err := os.ReadFile(logPath)
 			if err != nil || strings.Contains(string(logged), "secret") {
 				t.Fatalf("unexpected activity log: %q (%v)", logged, err)

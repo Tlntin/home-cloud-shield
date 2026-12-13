@@ -63,6 +63,7 @@ declare module 'libvpnclientbridge.so' {
   export function reloadHTTPSURLRules(path: string): string | undefined;
   export function appTunnelAvailable(): boolean;
   export function appTunnelRunning(): boolean;
+  export function detachAppTunnel(): boolean;
   export function stopDnsFilter(): string | undefined;
   export function reloadDnsRules(rulesPath: string): string | undefined;
   export function setUpstreamDns(upstreamDnsIp: string): string | undefined;

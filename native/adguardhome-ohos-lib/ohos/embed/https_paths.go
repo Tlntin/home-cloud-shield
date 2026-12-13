@@ -106,12 +106,17 @@ func validHTTPSPath(path string) bool {
 	return err == nil && u.EscapedPath() == path
 }
 
+const maxHTTPSLeaves = 128
+
 type httpsPolicy struct {
 	allHosts bool
 	rules    map[string]map[string]bool
 	ca       tls.Certificate
 	roots    *x509.CertPool
 	slots    chan struct{}
+	// Private keys live only for this tunnel and its CA.
+	leafMu sync.Mutex
+	leaves map[string]tls.Certificate
 }
 
 func parseHTTPSRules(text string) (map[string]map[string]bool, error) {
@@ -297,6 +302,17 @@ func httpsOriginRoots(directory string) (*x509.CertPool, error) {
 }
 
 func (p *httpsPolicy) leaf(host string) (tls.Certificate, error) {
+	// Serialize misses so parallel connections to one host sign only once.
+	p.leafMu.Lock()
+	defer p.leafMu.Unlock()
+	now := time.Now()
+	if now.Before(p.ca.Leaf.NotBefore) || !now.Before(p.ca.Leaf.NotAfter) {
+		return tls.Certificate{}, errors.New("HTTPS root certificate is invalid or expired")
+	}
+	if cached, ok := p.leaves[host]; ok && !now.Before(cached.Leaf.NotBefore) &&
+		now.Add(time.Minute).Before(cached.Leaf.NotAfter) {
+		return cached, nil
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -305,14 +321,34 @@ func (p *httpsPolicy) leaf(host string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	now := time.Now()
 	template := &x509.Certificate{
 		SerialNumber: serial, DNSNames: []string{host},
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	cert, err := x509.CreateCertificate(rand.Reader, template, p.ca.Leaf, &key.PublicKey, p.ca.PrivateKey)
-	return tls.Certificate{Certificate: [][]byte{cert}, PrivateKey: key}, err
+	if template.NotAfter.After(p.ca.Leaf.NotAfter) {
+		template.NotAfter = p.ca.Leaf.NotAfter
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, p.ca.Leaf, &key.PublicKey, p.ca.PrivateKey)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+	if p.leaves == nil {
+		p.leaves = make(map[string]tls.Certificate)
+	}
+	if len(p.leaves) >= maxHTTPSLeaves {
+		for name := range p.leaves {
+			delete(p.leaves, name)
+			break
+		}
+	}
+	p.leaves[host] = cert
+	return cert, nil
 }
 
 // Go's TLS parser reads ClientHello while writes are held back. If we leave

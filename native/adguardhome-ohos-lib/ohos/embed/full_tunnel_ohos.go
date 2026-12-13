@@ -41,6 +41,9 @@ type appTunnel struct {
 	rules     map[netip.AddrPort]struct{}
 	logPath   string
 	logMu     sync.Mutex
+	logBuffer []byte
+	logTimer  *time.Timer
+	lastEvent time.Time
 	https     *httpsPolicy
 }
 
@@ -200,6 +203,7 @@ func ShieldTunnelStop() {
 	tunnel.listener.Close()
 	<-tunnel.done
 	tunnel.clients.Wait()
+	tunnel.flushLog()
 	tunnel = nil
 	activeImages.Store(nil)
 	activeHTTPSURLRules.Store(nil)
@@ -213,17 +217,44 @@ func (t *appTunnel) record(network, action string, dst netip.AddrPort, reason st
 func (t *appTunnel) recordAt(start time.Time, network, action string, dst netip.AddrPort, reason string) {
 	t.logMu.Lock()
 	defer t.logMu.Unlock()
-	// Retention rotates by rename. Reopen on each connection event so a live
-	// tunnel follows the new active file, including across a log clear.
-	f, err := os.OpenFile(t.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
 	if reason != "" {
 		reason = "\t" + reason
 	}
-	fmt.Fprintf(f, "%s\t%s\t%s\t%s%s\n", start.UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst, reason)
+	t.logBuffer = fmt.Appendf(t.logBuffer, "%s\t%s\t%s\t%s%s\n", start.UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst, reason)
+	// Isolated requests need no timer. During bursts the first queued event
+	// sets a fixed deadline, so continuous traffic cannot starve the UI.
+	const window = 100 * time.Millisecond
+	now := time.Now()
+	isolated := now.Sub(t.lastEvent) >= window
+	t.lastEvent = now
+	if isolated || len(t.logBuffer) >= 16*1024 {
+		t.flushLogLocked()
+	} else if t.logTimer == nil {
+		t.logTimer = time.AfterFunc(window, t.flushLog)
+	}
+}
+
+func (t *appTunnel) flushLog() {
+	t.logMu.Lock()
+	defer t.logMu.Unlock()
+	if t.logTimer != nil {
+		t.logTimer.Stop()
+		t.logTimer = nil
+	}
+	t.flushLogLocked()
+}
+
+func (t *appTunnel) flushLogLocked() {
+	if len(t.logBuffer) == 0 {
+		return
+	}
+	// Reopen per batch to follow retention rotation and file replacement.
+	f, err := os.OpenFile(t.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err == nil {
+		_, _ = f.Write(t.logBuffer)
+		f.Close()
+	}
+	t.logBuffer = t.logBuffer[:0]
 }
 
 func (t *appTunnel) dial(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {

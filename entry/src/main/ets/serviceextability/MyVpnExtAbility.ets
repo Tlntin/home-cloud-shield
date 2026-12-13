@@ -1,5 +1,6 @@
 import { Want, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { process } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -40,6 +41,9 @@ const WANT_NATIVE_VERBOSE_LOG = 'nativeVerboseLog';
 const UI_WATCH_FILE_NAME = 'ui_watch';
 const UI_WATCH_FRESH_MS = 10000;
 const IDLE_STATUS_HEARTBEAT_MS = 30000;
+const IDLE_PUMP_MS = 10000;
+const POWER_SAMPLE_MS = 10 * 60 * 1000;
+const CLOSE_WRITE_EVENT = 0x08;
 // Persistent status-bar notification ("常驻通知栏"): the UI writes vpn/notify.json
 // (enable flag, refresh interval, and the localized labels) and this process
 // publishes/updates an ongoing notification showing live filtered / allowed /
@@ -283,6 +287,12 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private uiWatchFilePath: string = '';
   private lastStatusWriteMs: number = 0;
   private statusTimer: number = -1;
+  private uiWatcher?: fileIo.Watcher;
+  private pumpIntervalMs: number = 0;
+  private sampleStartMs: number = 0;
+  private sampleCpuMs: number = 0;
+  private sampleTicks: number = 0;
+  private sampleVisibleTicks: number = 0;
   // Persistent stats notification state (see NOTIFY_CONFIG_FILE_NAME).
   private notifyConfigFilePath: string = '';
   private lastNotifyConfigSignature: string = '';
@@ -775,6 +785,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
 
     // The rules baseline is captured before loading the native index.
     this.lastUpstreamSignature = this.upstreamFileSignature();
+    this.watchUiResume();
+    this.sampleStartMs = Date.now();
+    this.sampleCpuMs = this.processCpuMs();
     this.startStatusPump();
     // Re-pull the underlying DNS into the tun whenever the network changes
     // (e.g. Wi-Fi <-> cellular), so the capture host routes don't go stale.
@@ -794,7 +807,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   // Create the tun and start the native DNS filter using routes computed from
   // the current network. Shared by initial setup and live network-change
   // reconfiguration. Throws on any failure.
-  private async createTunAndStartFilter(): Promise<void> {
+  private async createTunAndStartFilter(keepAgh: boolean = false): Promise<void> {
     if (this.vpnConnection === undefined) {
       throw new Error('VpnConnection is not available');
     }
@@ -814,6 +827,8 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         return;
       }
       const underlyingDns = network.dns;
+      const previousIpv4Only = this.tunnelIpv4Only;
+      const previousUpstream = this.upstreamDnsIp;
       this.tunnelIpv4Only = tunnelRules !== undefined && network.ipv4Only;
       // Auto mode: resolve the effective upstream from the live system/router DNS
       // (falls back to the manual list). Both engines read this.upstreamDnsIp below.
@@ -839,10 +854,19 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         throw new Error('VPN create returned an invalid tun fd (-1). Please check system VPN authorization state.');
       }
       let nativeError: string | undefined;
-      if (this.filterMode === FILTER_MODE_FULL) {
+      // Recheck after create(): network properties and rule files may have
+      // changed while the old connection was being destroyed.
+      if (keepAgh && previousIpv4Only === this.tunnelIpv4Only && previousUpstream === this.upstreamDnsIp &&
+        this.aghInputsUnchanged()) {
+        this.appendDebugLog('==/vpn_ext/agh_reused/');
+      } else if (this.filterMode === FILTER_MODE_FULL) {
         // Full mode: hand all filtering to the embedded AdGuardHome engine.
         // Generate its config from the current rules/upstream, then start it and
         // relay TUN DNS to its loopback listener.
+        if (keepAgh) {
+          vpnclientbridge.stopDnsFilter();
+        }
+        this.lastRulesSignature = this.rulesFileSignature();
         this.writeAghConfig();
         try {
           fileIo.mkdirSync(this.aghWorkDirPath, true);
@@ -940,16 +964,23 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       'DNS-only VPN is active. DNS requests are visible, rule-matched, and forwarded or blocked locally.';
   }
 
-  // Tear down the running native filter and tun, then rebuild both with routes
-  // computed from the current network. The status pump and the network listener
-  // stay alive across this. Throws if the rebuild fails.
-  private async reapplyVpnConfig(): Promise<void> {
+  // Only a network event can reuse the standalone DNS server. App split
+  // edits (including DNS allowlists) always rebuild both parts.
+  private aghInputsUnchanged(): boolean {
+    return this.filterMode === FILTER_MODE_FULL && this.appTunnelRules !== undefined &&
+      !this.upstreamAuto && this.lastRulesSignature.length > 0 &&
+      this.lastRulesSignature === this.rulesFileSignature() &&
+      this.lastUpstreamSignature === this.upstreamFileSignature();
+  }
+
+  private async reapplyVpnConfig(networkChange: boolean = false): Promise<void> {
     if (this.vpnConnection === undefined) {
       return;
     }
     this.appendDebugLog('==/vpn_ext/reapply_begin/');
     this.writeStatus('creating', false, 'Reconfiguring the VPN for the current network.');
-    const nativeStopErr: string | undefined = vpnclientbridge.stopDnsFilter();
+    const keepAgh: boolean = networkChange && this.aghInputsUnchanged() && vpnclientbridge.detachAppTunnel();
+    const nativeStopErr: string | undefined = keepAgh ? undefined : vpnclientbridge.stopDnsFilter();
     if (nativeStopErr !== undefined) {
       this.appendDebugLog(`==/vpn_ext/reapply_native_stop_error/ ${nativeStopErr}`);
     }
@@ -970,7 +1001,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     // system VPN authorization for this extension persists across it.
     try {
       this.vpnConnection = vpnExtension.createVpnConnection(this.context);
-      await this.createTunAndStartFilter();
+      await this.createTunAndStartFilter(keepAgh);
     } catch (err) {
       if (this.closing) {
         return;
@@ -1094,7 +1125,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
             this.appendDebugLog(`==/vpn_ext/net_change_noop/ reason=${reason} underlying=[${underlyingDns.join(',')}]`);
           } else {
             this.appendDebugLog(`==/vpn_ext/net_change_reconfigure/ reason=${reason} underlying=[${underlyingDns.join(',')}]`);
-            await this.reapplyVpnConfig();
+            await this.reapplyVpnConfig(true);
           }
         }
         if (!this.netRecheckPending) {
@@ -1106,13 +1137,55 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  // The UI writes this file in place on show. Watch just the marker, since
+  // observing the entire VPN directory would also wake us on every log write.
+  private watchUiResume(): void {
+    try {
+      const watcher = fileIo.createWatcher(this.uiWatchFilePath, CLOSE_WRITE_EVENT, () => {
+        if (!this.closing && this.pumpIntervalMs > 1000) {
+          this.startStatusPump();
+        }
+      });
+      watcher.start();
+      this.uiWatcher = watcher;
+    } catch (_) {
+      this.appendDebugLog('==/vpn_ext/ui_watch_fallback/');
+    }
+  }
+
+  private processCpuMs(): number {
+    try {
+      return process.getPastCpuTime();
+    } catch (_) {
+      return -1;
+    }
+  }
+
+  // Piggyback on existing ticks and shutdown. Process CPU time is not a
+  // battery reading, and UI marker visibility is not system foreground time.
+  private samplePower(final: boolean): void {
+    const now = Date.now();
+    const elapsed = now - this.sampleStartMs;
+    if (this.sampleStartMs === 0 || elapsed < (final ? 30000 : POWER_SAMPLE_MS)) {
+      return;
+    }
+    const cpu = this.processCpuMs();
+    const delta = this.sampleCpuMs >= 0 && cpu >= this.sampleCpuMs ? cpu - this.sampleCpuMs : -1;
+    this.appendDebugLog(`==/vpn_ext/power_sample/ elapsed_ms=${elapsed} cpu_ms=${delta} ticks=${this.sampleTicks} ui_ticks=${this.sampleVisibleTicks} interval_ms=${this.pumpIntervalMs}`);
+    this.sampleStartMs = now;
+    this.sampleCpuMs = cpu;
+    this.sampleTicks = 0;
+    this.sampleVisibleTicks = 0;
+  }
+
   private startStatusPump(intervalMs: number = 1000): void {
     if (this.statusTimer >= 0) {
       clearInterval(this.statusTimer);
     }
 
+    this.pumpIntervalMs = intervalMs;
     this.statusTimer = setInterval(() => {
-      if (this.reconfiguring || this.tunFd < 0) {
+      if (this.closing || this.reconfiguring || this.tunFd < 0) {
         return;
       }
       if (this.appTunnelRules !== undefined && !vpnclientbridge.appTunnelRunning()) {
@@ -1146,12 +1219,20 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       // Phase transitions elsewhere still call writeStatus directly and are
       // never deferred.
       const watching = this.isUiWatching();
-      // Remain below the UI's 5 s launch grace even on the idle cadence.
-      const nextInterval = watching || this.notificationEnabled ? 1000 : 3000;
+      this.sampleTicks++;
+      if (watching) {
+        this.sampleVisibleTicks++;
+      }
+      this.samplePower(false);
+      // Without file events stay below the UI's 5 s launch grace.
+      const idleInterval = this.uiWatcher === undefined ? 3000 : IDLE_PUMP_MS;
+      const nextInterval = watching || this.notificationEnabled ? 1000 : idleInterval;
       if (intervalMs !== nextInterval) {
         this.startStatusPump(nextInterval);
       }
-      if (!watching && Date.now() - this.lastStatusWriteMs < IDLE_STATUS_HEARTBEAT_MS) {
+      // A reconfigure can write between ticks. Write early if waiting until
+      // the following tick would miss the UI's stale-status deadline.
+      if (!watching && Date.now() - this.lastStatusWriteMs + nextInterval < IDLE_STATUS_HEARTBEAT_MS + 1000) {
         return;
       }
       this.writeStatus(
@@ -1832,6 +1913,12 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.closing = true;
+    this.samplePower(true);
+    try {
+      this.uiWatcher?.stop();
+    } catch (_) {
+    }
+    this.uiWatcher = undefined;
     this.unregisterNetworkListener();
     this.cancelStatsNotification();
     if (this.statusTimer >= 0) {

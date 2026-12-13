@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-func testHTTPSCA(t *testing.T) (tls.Certificate, *x509.CertPool) {
+func testHTTPSCA(t testing.TB) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	dir := t.TempDir()
 	ca, cert, err := readHTTPSCA(dir, true)
@@ -35,6 +35,97 @@ func testHTTPSCA(t *testing.T) (tls.Certificate, *x509.CertPool) {
 		t.Fatal("CA export is not a certificate")
 	}
 	return ca, pool
+}
+
+func TestHTTPSLeafCache(t *testing.T) {
+	ca, _ := testHTTPSCA(t)
+	p := &httpsPolicy{ca: ca}
+	const host = "test.example"
+	results := make(chan tls.Certificate, 16)
+	for range cap(results) {
+		go func() {
+			cert, err := p.leaf(host)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- cert
+		}()
+	}
+	first := <-results
+	for i := 1; i < cap(results); i++ {
+		if next := <-results; next.PrivateKey != first.PrivateKey {
+			t.Fatal("parallel handshakes signed duplicate certificates")
+		}
+	}
+	if first.Leaf == nil || first.Leaf.VerifyHostname(host) != nil {
+		t.Fatal("invalid cached leaf")
+	}
+	first.Leaf.NotAfter = time.Now()
+	fresh, err := p.leaf(host)
+	if err != nil || fresh.PrivateKey == first.PrivateKey {
+		t.Fatal("expired leaf reused")
+	}
+	for i := range maxHTTPSLeaves + 1 {
+		other, err := p.leaf(fmt.Sprintf("%d.example", i))
+		if err != nil || other.PrivateKey == fresh.PrivateKey || len(p.leaves) > maxHTTPSLeaves {
+			t.Fatal("cache must be bounded and scoped to one host")
+		}
+	}
+	ca.Leaf.NotAfter = time.Now().Add(-time.Second)
+	if _, err = p.leaf(fmt.Sprintf("%d.example", maxHTTPSLeaves)); err == nil {
+		t.Fatal("expired CA accepted")
+	}
+}
+
+func BenchmarkHTTPSLeaf(b *testing.B) {
+	ca, _ := testHTTPSCA(b)
+	for _, reuse := range []bool{false, true} {
+		b.Run(fmt.Sprintf("reuse=%t", reuse), func(b *testing.B) {
+			p := &httpsPolicy{ca: ca}
+			for b.Loop() {
+				if !reuse {
+					delete(p.leaves, "test.example")
+				}
+				if _, err := p.leaf("test.example"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestTunnelLogBursts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tunnel.log")
+	tun := &appTunnel{logPath: path}
+	defer tun.flushLog()
+	dst := netip.MustParseAddrPort("192.0.2.1:443")
+	record := func() { tun.record("tcp", "allowed", dst, "") }
+	record()
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	for range 1000 {
+		record()
+	}
+	// The timer must flush the tail even if traffic stops.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, _ := os.ReadFile(path)
+		if strings.Count(string(data), "\n") == 1000 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("burst not flushed to the new active log")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	record()
+	record()
+	tun.flushLog()
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Count(string(data), "\n") != 1002 {
+		t.Fatal("shutdown lost log records")
+	}
 }
 
 func TestHTTPSPaths(t *testing.T) {
