@@ -5,6 +5,8 @@ export interface NetworkRequestActivity {
   method: string;
   blocked: boolean;
   https: boolean;
+  bytes: number; // -1 for older logs or opaque transfers
+  count: number;
 }
 
 export interface HTTPSInspectionMigration {
@@ -37,9 +39,9 @@ export function migrateHTTPSInspection(text: string): HTTPSInspectionMigration |
 export function readNetworkActivity(lines: string[], cutoff: number, limit: number): NetworkRequestActivity[] {
   const entries: NetworkRequestActivity[] = [];
   const repetitions: Map<string, number> = new Map<string, number>();
-  for (let i = lines.length - 1; i >= 0 && entries.length < limit; i--) {
+  for (let i = lines.length - 1; i >= 0; i--) {
     const fields: string[] = lines[i].split('\t');
-    if (fields.length !== 5 || (fields[1] !== 'HTTP' && fields[1] !== 'HTTPS') ||
+    if ((fields.length !== 5 && fields.length !== 6) || (fields[1] !== 'HTTP' && fields[1] !== 'HTTPS') ||
       (fields[2] !== 'allowed' && fields[2] !== 'blocked')) {
       continue;
     }
@@ -48,13 +50,70 @@ export function readNetworkActivity(lines: string[], cutoff: number, limit: numb
     if (!Number.isFinite(ts) || ts < cutoff || request === null) {
       continue;
     }
+    const bytes = fields.length === 6 && /^\d+$/.test(fields[5]) ? Number(fields[5]) : -1;
+    if (fields.length === 6 && (!Number.isSafeInteger(bytes) || bytes < 0)) {
+      continue;
+    }
     const repetition: number = repetitions.get(lines[i]) ?? 0;
     repetitions.set(lines[i], repetition + 1);
     const https: boolean = fields[1] === 'HTTPS';
     entries.push({ key: `${repetition}:${lines[i]}`, ts: ts, url: `${https ? 'https' : 'http'}://${request[2]}`,
-      method: request[1], blocked: fields[2] === 'blocked', https: https });
+      method: request[1], blocked: fields[2] === 'blocked', https: https, bytes: bytes, count: 1 });
   }
-  return entries;
+  return entries.sort((a, b) => b.ts - a.ts).slice(0, limit);
+}
+
+export type RequestSort = 'time' | 'traffic' | 'count';
+
+export function formatTraffic(bytes: number): string {
+  if (bytes < 0) {
+    return '—';
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return `${Number(bytes.toFixed(i === 0 ? 0 : 2))} ${units[i]}`;
+}
+
+export function trafficTotal(items: NetworkRequestActivity[]): string {
+  let bytes = 0;
+  let known = 0;
+  for (const item of items) {
+    if (item.bytes >= 0) {
+      bytes += item.bytes;
+      known++;
+    }
+  }
+  if (known === 0 && items.length > 0) {
+    return '—';
+  }
+  return (known < items.length ? '≥ ' : '') + formatTraffic(bytes);
+}
+
+export function sortRequests(items: NetworkRequestActivity[], sort: RequestSort): NetworkRequestActivity[] {
+  if (sort === 'time') {
+    return items;
+  }
+  if (sort === 'traffic') {
+    return items.slice().sort((a, b) => b.bytes - a.bytes || b.ts - a.ts);
+  }
+  // Keep allow/block decisions separate so each path action remains unambiguous.
+  const groups = new Map<string, NetworkRequestActivity>();
+  for (const item of items) {
+    const id = `${item.blocked} ${item.method} ${item.url}`;
+    const previous = groups.get(id);
+    if (previous === undefined) {
+      groups.set(id, { key: item.key, ts: item.ts, method: item.method, url: item.url, https: item.https,
+        blocked: item.blocked, bytes: item.bytes, count: 1 });
+    } else {
+      previous.count++;
+      previous.bytes = previous.bytes < 0 || item.bytes < 0 ? -1 : previous.bytes + item.bytes;
+    }
+  }
+  return Array.from(groups.values()).sort((a, b) => b.count - a.count || b.ts - a.ts);
 }
 
 const HTTPS_URL: RegExp = /^https:\/\/([a-z0-9.-]+)(\/[a-z0-9%._~!$&'()*+,;=:@/\[\]-]*)$/i;

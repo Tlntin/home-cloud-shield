@@ -81,7 +81,7 @@ func TestImageRelay(t *testing.T) {
 			client, remote := &fakeImageConn{}, &fakeImageConn{}
 			in := bufio.NewReaderSize(strings.NewReader(tt.request), 32768)
 			out := bufio.NewReaderSize(strings.NewReader(tt.response), 32768)
-			if !relayPlainHTTP(client, remote, in, out, func(*http.Request, bool) {}) {
+			if !relayPlainHTTP(client, remote, in, out, func(*http.Request, bool, time.Time, int64) {}) {
 				io.Copy(remote, in)
 				io.Copy(client, out)
 			}
@@ -111,7 +111,7 @@ func TestImageFragmentsAndReload(t *testing.T) {
 	}
 	done := make(chan bool, 1)
 	go func() {
-		done <- relayPlainHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote), func(*http.Request, bool) {})
+		done <- relayPlainHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote), func(*http.Request, bool, time.Time, int64) {})
 	}()
 	const get = "GET /asset HTTP/1.1\r\nHost: a.test\r\n\r\n"
 	const reply = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\npic"
@@ -153,8 +153,15 @@ func TestPlainHTTPActivity(t *testing.T) {
 		name, request, response string
 		activity                []string
 	}{
-		{"keep_alive", fetch + fetch, reply + reply, []string{"GET example.test:80/feed", "GET example.test:80/feed"}},
-		{"request_body", send, reply, []string{"POST example.test:80/submit"}},
+		{"keep_alive", fetch + fetch, reply + reply, []string{"GET example.test:80/feed\t2", "GET example.test:80/feed\t2"}},
+		{"request_body", send, reply, []string{"POST example.test:80/submit\t8"}},
+		{"chunked", fetch, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\n\r\n",
+			[]string{"GET example.test:80/feed\t2"}},
+		{"close_delimited", fetch, "HTTP/1.0 200 OK\r\n\r\nHello", []string{"GET example.test:80/feed\t5"}},
+		{"head_then_get", "HEAD" + fetch[3:] + fetch, reply[:len(reply)-2] + reply,
+			[]string{"HEAD example.test:80/feed\t0", "GET example.test:80/feed\t2"}},
+		{"partial_upload", send[:len(send)-2], reply, []string{"POST example.test:80/submit"}},
+		{"truncated", fetch, reply[:len(reply)-1], []string{"GET example.test:80/feed\t1"}},
 		{"binary", binary, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -167,8 +174,8 @@ func TestPlainHTTPActivity(t *testing.T) {
 			in := bufio.NewReader(strings.NewReader(tc.request))
 			out := bufio.NewReader(strings.NewReader(tc.response))
 			dst := netip.MustParseAddrPort("192.0.2.1:80")
-			if !relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool) {
-				tunnel.recordPlainHTTP(req, dst, blocked)
+			if !relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64) {
+				tunnel.recordPlainHTTP(req, dst, blocked, start, size)
 			}) {
 				io.Copy(remote, in)
 				io.Copy(client, out)

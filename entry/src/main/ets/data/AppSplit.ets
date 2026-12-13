@@ -104,3 +104,34 @@ export function normalizeAppSplitList(raw: AppSplitEntry[] | undefined): AppSpli
   }
   return out;
 }
+
+// AppGallery's shared URL can include a title, tracking parameters and punctuation.
+export function sharedBundleName(value: string): string {
+  const match = value.match(/https:\/\/appgallery\.huawei\.com\/app\/detail\?(?:[^#\s]*&)?id=([a-z0-9_.]+)(?=&|#|\s|$|[，。])/i);
+  return match !== null && isValidBundleName(match[1]) ? match[1] : value.trim();
+}
+
+interface DeviceApp {
+  bundleName: string;
+  label?: string;
+}
+
+// bm dump -a -l exports bundleName and label. Importing never enables an app.
+export function deviceAppChoices(text: string, self: string): AppSplitEntry[] {
+  const rows = JSON.parse(text.trim()) as DeviceApp[];
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+  const result: AppSplitEntry[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row || typeof row.bundleName !== 'string' || row.bundleName === self ||
+      !isValidBundleName(row.bundleName) || seen.has(row.bundleName)) {
+      continue;
+    }
+    seen.add(row.bundleName);
+    const name = typeof row.label === 'string' ? row.label.trim().slice(0, 100) : '';
+    result.push({ bundle: row.bundleName, name: name, enabled: false });
+  }
+  return result;
+}

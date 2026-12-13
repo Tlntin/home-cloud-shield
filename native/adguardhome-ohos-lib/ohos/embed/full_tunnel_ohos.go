@@ -206,6 +206,11 @@ func ShieldTunnelStop() {
 }
 
 func (t *appTunnel) record(network, action string, dst netip.AddrPort, reason string) {
+	t.recordAt(time.Now(), network, action, dst, reason)
+}
+
+// HTTP records are completed after forwarding but ordered by request start.
+func (t *appTunnel) recordAt(start time.Time, network, action string, dst netip.AddrPort, reason string) {
 	t.logMu.Lock()
 	defer t.logMu.Unlock()
 	// Retention rotates by rename. Reopen on each connection event so a live
@@ -218,7 +223,7 @@ func (t *appTunnel) record(network, action string, dst netip.AddrPort, reason st
 	if reason != "" {
 		reason = "\t" + reason
 	}
-	fmt.Fprintf(f, "%s\t%s\t%s\t%s%s\n", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst, reason)
+	fmt.Fprintf(f, "%s\t%s\t%s\t%s%s\n", start.UTC().Format("2006-01-02T15:04:05.000Z"), network, action, dst, reason)
 }
 
 func (t *appTunnel) dial(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {
@@ -398,8 +403,8 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 	}
 	if dst.Port() == 80 {
 		in, out := bufio.NewReaderSize(client, 32768), bufio.NewReaderSize(remote, 32768)
-		if relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool) {
-			t.recordPlainHTTP(req, dst, blocked)
+		if relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64) {
+			t.recordPlainHTTP(req, dst, blocked, start, size)
 		}) {
 			return
 		}
@@ -422,7 +427,7 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 	<-done
 }
 
-func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, blocked bool) {
+func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, blocked bool, start time.Time, size int64) {
 	authority, err := url.Parse("http://" + req.Host)
 	if err != nil || authority.Host != req.Host || authority.Hostname() == "" || len(req.Host) > 260 {
 		return
@@ -435,7 +440,11 @@ func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, block
 	if blocked {
 		action = "blocked"
 	}
-	t.record("HTTP", action, dst, req.Method+" "+strings.ToLower(authority.Host)+path)
+	message := req.Method + " " + strings.ToLower(authority.Host) + path
+	if size >= 0 {
+		message += fmt.Sprintf("\t%d", size)
+	}
+	t.recordAt(start, "HTTP", action, dst, message)
 }
 
 func (t *appTunnel) handleUDP(client *net.TCPConn, sourcePort uint16) {

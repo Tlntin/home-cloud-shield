@@ -34,7 +34,8 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 
 - **Dual filtering engine**: lightweight (default, low power) / full (embedded AdGuardHome core), switchable from a dropdown on the home page.
 - **Dual network mode**: VPN mode (device-wide DNS takeover) / pure DNS proxy mode (no VPN slot used, **coexists with another VPN / proxy app**).
-- **Per-app routing** (VPN mode): Bypass (chosen apps skip filtering) / Only (filter just the chosen apps). Add apps by bundle name. Changes apply automatically.
+- **Per-app routing** (VPN mode): Bypass skips the selected apps and Only filters just those apps. Paste an AppGallery link or enter a bundle name. Ordinary apps cannot enumerate all installed apps directly. To import a device list, save the output of `hdc shell bm dump -a -l` as a UTF-8 JSON array and open it on the device under **Choose apps → Import list**. Only selected new apps are saved.
+- **Recent HTTP(S) requests**: With Full VPN in Only mode, Home summarizes up to 60 recent requests in the log preview. HTTPS proxying requires a certificate and applies to all selected apps. Traffic includes measured request and response bodies, excluding headers, TLS overhead and opaque connections. `—` means unavailable and `≥` marks a partial total. Sort by time (default), individual size or frequency grouped by method, URL without query parameters and filtering result.
 - **Works on Wi-Fi too**: Wi-Fi-provided resolvers and common public DNS are captured automatically, with re-adaptation on Wi-Fi ↔ cellular switches (fixed in v0.0.5).
 - **Rule management**: import / edit / toggle / export AdGuard-style DNS rules; plus **whole-config JSON import / export** (compatible with the `adguard.json` of the "AdGuard content blocker" app).
 - **Both engines** support cached online subscriptions with preview, refresh and validation.

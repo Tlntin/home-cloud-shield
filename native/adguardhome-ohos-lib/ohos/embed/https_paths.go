@@ -391,6 +391,32 @@ func (t *appTunnel) relayHTTPS(client, remote net.Conn, dst netip.AddrPort) (io.
 	return client, true
 }
 
+// Count only entity bytes. Transport can read the request concurrently with
+// response writes. Unwrap keeps ResponseController streaming support intact.
+type uploadBody struct {
+	io.ReadCloser
+	bytes atomic.Int64
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.bytes.Add(int64(n))
+	return n, err
+}
+
+type downloadWriter struct {
+	http.ResponseWriter
+	bytes int64
+}
+
+func (w *downloadWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
+}
+
+func (w *downloadWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (t *appTunnel) serveHTTPS(client *tls.Conn, origin net.Conn, dst netip.AddrPort, host string, paths map[string]bool) {
 	var used atomic.Bool
 	transport := &http.Transport{
@@ -426,14 +452,25 @@ func (t *appTunnel) serveHTTPS(client *tls.Conn, origin net.Conn, dst netip.Addr
 			return
 		}
 		if activeHTTPSURLRules.Load().decision(host+path, paths[path]) {
-			t.record("HTTPS", "blocked", dst, req.Method+" "+host+path)
+			t.record("HTTPS", "blocked", dst, req.Method+" "+host+path+"\t0")
 			http.Error(w, "Blocked by HTTPS path rule", http.StatusForbidden)
 			return
 		}
-		if len(path) <= 2048 {
-			t.record("HTTPS", "allowed", dst, req.Method+" "+host+path)
+		if len(path) > 2048 {
+			proxy.ServeHTTP(w, req)
+			return
 		}
-		proxy.ServeHTTP(w, req)
+		start := time.Now()
+		up := &uploadBody{ReadCloser: req.Body}
+		if req.Body != nil && req.Body != http.NoBody {
+			req.Body = up
+		}
+		down := &downloadWriter{ResponseWriter: w}
+		defer func() {
+			t.recordAt(start, "HTTPS", "allowed", dst,
+				fmt.Sprintf("%s %s%s\t%d", req.Method, host, path, up.bytes.Load()+down.bytes))
+		}()
+		proxy.ServeHTTP(down, req)
 	})
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 64 * 1024, BaseContext: func(net.Listener) context.Context { return t.ctx }}

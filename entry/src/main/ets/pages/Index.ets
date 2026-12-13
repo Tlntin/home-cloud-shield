@@ -18,7 +18,7 @@ import { webview } from '@kit.ArkWeb';
 import { taskpool, util } from '@kit.ArkTS';
 import { formatTunnelLine, TunnelLogLabels } from '../data/DebugLogFiles';
 import { formatHTTPSURLRule, HTTPSInspectionMigration, NetworkRequestActivity, migrateHTTPSInspection, readNetworkActivity,
-  withoutHTTPSURLRules } from '../data/HTTPSActivity';
+  formatTraffic, RequestSort, sortRequests, trafficTotal, withoutHTTPSURLRules } from '../data/HTTPSActivity';
 import { writeDebugHistory } from '../data/DebugLogExport';
 import { dnsLogDb, DnsLogRow, DnsLogSummary } from '../data/DnsLogDb';
 import { dnsStats } from '../data/DnsStats';
@@ -37,7 +37,7 @@ import { DEFAULT_SHIELD_PALETTE, paletteAlpha, SHIELD_PALETTES, ShieldColors, Sh
   shieldPalette } from '../theme/ShieldPalette';
 import {
   APP_SPLIT_MAX_BUNDLES, APP_TUNNEL_LOG_FILE, APP_TUNNEL_RULES_MAX_LENGTH, HTTPS_ALL_HOSTS, httpsSystemRootsPath,
-  AppSplitEntry, AppSplitFile, AppSplitMode, isValidBundleName,
+  AppSplitEntry, AppSplitFile, AppSplitMode, isValidBundleName, deviceAppChoices, sharedBundleName,
   normalizeAppSplitList, normalizeAppSplitMode, parseAppSplitDnsAllowlist
 } from '../data/AppSplit';
 import type { PromptAction } from '@ohos.arkui.UIContext';
@@ -143,10 +143,12 @@ const ME_PAGE_PREFERENCES = 'preferences';
 const ME_PAGE_BACKGROUND = 'background';
 const ME_PAGE_DIAGNOSTICS = 'diagnostics';
 const ME_PAGE_SYNC = 'sync';
+const ME_PAGE_RECOMMENDATIONS = 'recommendations';
 const ME_PAGE_ABOUT = 'about';
 const ME_PAGE_NETWORK = 'network';
 const ME_PAGE_DNS = 'dns';
 const ME_PAGE_WEB = 'web';
+const ME_PAGE_APP_CHOICES = 'appChoices';
 const ME_PAGE_APP_SPLIT = 'appSplit';
 // Mirror of the extension's idle heartbeat. While the extension may still be
 // idling (right after this page becomes visible, before it notices ui_watch),
@@ -819,7 +821,7 @@ interface SettingsRowTextParam {
 interface MeLinkParam {
   name: string;
   icon: Resource;
-  description: string;
+  description?: string;
   tile?: boolean;
 }
 
@@ -1091,8 +1093,16 @@ struct Index {
   @State httpsPathsFeedback: string = '';
   @State httpsCertificateExporting: boolean = false;
   @State showNetworkActivity: boolean = false;
+  @State requestSort: RequestSort = 'time';
+  @State networkActivityFeedback: string = '';
   @State recentNetworkRequests: NetworkRequestActivity[] = [];
+  private networkActivityClearBefore: number = 0;
   private appTunnelAvailable: boolean = vpnclientbridge.appTunnelAvailable();
+  @State appChoices: AppSplitEntry[] = [];
+  @State appSearch: string = '';
+  @State choicesFeedback: string = '';
+  @State choicesHTTPS: boolean = false;
+  private importedApps: AppSplitEntry[] = [];
   @State showAppSplitAddSheet: boolean = false;
   @State appSplitBundleInput: string = '';
   @State appSplitNameInput: string = '';
@@ -1388,15 +1398,17 @@ struct Index {
     return true;
   }
 
-  private async copyText(text: string): Promise<void> {
+  private async copyText(text: string): Promise<boolean> {
     if (text.trim().length === 0) {
-      return;
+      return false;
     }
     try {
       const board = pasteboard.getSystemPasteboard();
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       await board.setData(data);
+      return true;
     } catch (_) {
+      return false;
     }
   }
 
@@ -4775,6 +4787,55 @@ struct Index {
     }
   }
 
+  private networkActivityText(): string {
+    return this.recentNetworkRequests.map((item: NetworkRequestActivity) => {
+      const action: string = this.t(item.blocked ? 'blockedTag' : 'allowedTag');
+      return `${this.formatQueryTimestamp(item.ts)}\t${action}\t${item.method}\t${item.url}\t${formatTraffic(item.bytes)}`;
+    }).join('\n');
+  }
+
+  private async exportNetworkActivity(): Promise<void> {
+    const content: string = this.networkActivityText();
+    if (content.length === 0) {
+      this.networkActivityFeedback = this.tri('No requests to export', '没有可导出的请求', '沒有可匯出的請求');
+      return;
+    }
+    try {
+      const name: string | undefined = await this.exportTextToDownloadDirectory('http_requests', 'txt', content);
+      this.networkActivityFeedback = name === undefined ? this.exportCanceledMessage() : this.exportSuccessMessage(name);
+    } catch (err) {
+      this.networkActivityFeedback = this.errorMessage(err);
+    }
+  }
+
+  private confirmClearNetworkActivity(): void {
+    this.getUIContext().showAlertDialog({
+      message: this.tri('Clear recent HTTP(S) requests and reset the counts? The diagnostics log follows its retention settings.',
+        '清理最近 HTTP(S) 请求并重置计数？调试日志按其保留设置管理。',
+        '清理最近 HTTP(S) 請求並重設計數？除錯記錄依其保留設定管理。'),
+      buttons: [
+        { value: this.t('cancel'), action: () => {} },
+        {
+          value: this.t('confirm'),
+          action: () => {
+            const cutoff: number = Date.now() + 1;
+            if (!this.writeAtomicTextFile(this.networkActivityClearFilePath(), `${cutoff}`)) {
+              this.networkActivityFeedback = this.tri('Could not clear requests', '清理请求失败', '清理請求失敗');
+              return;
+            }
+            this.networkActivityClearBefore = cutoff;
+            this.recentNetworkRequests = [];
+            this.networkActivityFeedback = this.tri('Recent requests cleared', '已清理最近请求', '已清理最近請求');
+          }
+        }
+      ]
+    });
+  }
+
+  private networkActivityClearFilePath(): string {
+    return `${this.appTunnelLogFilePath}.http-clear-before`;
+  }
+
   private clearDnsRequestData(): void {
     const appCleared = clearLogFile(this.queryLogFilePath);
     const aghCleared = clearLogFile(this.aghQueryLogPath());
@@ -5164,6 +5225,8 @@ struct Index {
     this.queryLogFilePath = `${vpnDir}/${QUERY_LOG_FILE_NAME}`;
     this.debugLogFilePath = `${vpnDir}/${DEBUG_LOG_FILE_NAME}`;
     this.appTunnelLogFilePath = `${vpnDir}/${APP_TUNNEL_LOG_FILE}`;
+    const clearedBefore: number = Number(this.readTextFile(this.networkActivityClearFilePath()));
+    this.networkActivityClearBefore = Number.isSafeInteger(clearedBefore) && clearedBefore > 0 ? clearedBefore : 0;
     this.upstreamDnsFilePath = `${vpnDir}/${UPSTREAM_DNS_FILE_NAME}`;
     this.stateFilePath = `${vpnDir}/${STATE_FILE_NAME}`;
     this.uiWatchFilePath = `${vpnDir}/${UI_WATCH_FILE_NAME}`;
@@ -6301,7 +6364,8 @@ struct Index {
       index -= 1;
     }
     const connections = this.logPreviewTail(this.appTunnelLogFilePath).split('\n');
-    const recent: NetworkRequestActivity[] = readNetworkActivity(connections, cutoff, 60);
+    const recent: NetworkRequestActivity[] = readNetworkActivity(connections,
+      Math.max(cutoff, this.networkActivityClearBefore), 60);
     if (recent.length !== this.recentNetworkRequests.length || recent.some((item: NetworkRequestActivity, i: number) =>
       item.key !== this.recentNetworkRequests[i].key)) {
       this.recentNetworkRequests = recent;
@@ -9593,7 +9657,15 @@ struct Index {
 
   @Builder
   private MePageMap(name: string) {
-    if (name === ME_PAGE_APP_SPLIT) {
+    if (name === ME_PAGE_APP_CHOICES) {
+      HdsNavDestination() {
+        this.AppChoicesPage()
+      }
+      .titleBar(this.pageTitleBar(this.appChoicesTitle()))
+      .titleMode(HdsNavDestinationTitleMode.MINI)
+      .hideToolBar(true)
+      .background(this.PageBackdrop())
+    } else if (name === ME_PAGE_APP_SPLIT) {
       HdsNavDestination() {
         this.AppSplitPage()
       }
@@ -9855,6 +9927,9 @@ struct Index {
         if (line !== undefined) {
           this.httpsPathsFeedback =
             this.tri(`Invalid hostname on line ${line}.`, `第 ${line} 行域名无效。`, `第 ${line} 行網域無效。`);
+        } else if (error === 'HTTPS inspection is unavailable in this build.') {
+          this.httpsPathsFeedback = this.tri('HTTPS proxy is unavailable in this build.',
+            '当前版本不支持 HTTPS 代理。', '目前版本不支援 HTTPS 代理。');
         } else if (error === 'HTTPS root certificate is unavailable') {
           this.httpsPathsFeedback = this.tri('Export and install the root certificate first.',
             '请先导出并安装根证书。', '請先匯出並安裝根憑證。');
@@ -9918,6 +9993,185 @@ struct Index {
   private removeAppSplitEntry(bundle: string): void {
     this.appSplitList = this.appSplitList.filter((e: AppSplitEntry) => e.bundle !== bundle);
     this.onAppSplitChanged();
+  }
+
+  private appChoicesTitle(): string {
+    return this.tri('Choose apps', '选择应用', '選擇應用程式');
+  }
+
+  private mergeAppChoices(current: AppSplitEntry[]): AppSplitEntry[] {
+    const known = new Set(current.map((app: AppSplitEntry) => app.bundle));
+    return current.concat(this.importedApps.filter((app: AppSplitEntry) => !known.has(app.bundle)));
+  }
+
+  private openAppChoices(): void {
+    this.appSearch = '';
+    this.choicesFeedback = '';
+    this.choicesHTTPS = this.httpsPathsEnabled;
+    this.appChoices = this.mergeAppChoices(this.appSplitList);
+    this.meStack.pushPathByName(ME_PAGE_APP_CHOICES, null);
+  }
+
+  private async importAppChoices(): Promise<void> {
+    try {
+      const doc = new picker.DocumentViewPicker(this.getHostContext());
+      const files = await doc.select({ maxSelectNumber: 1, fileSuffixFilters: ['.json'] });
+      if (files.length === 0) {
+        return;
+      }
+      const file = await fileIo.open(files[0], fileIo.OpenMode.READ_ONLY);
+      let content = '';
+      try {
+        const size = (await fileIo.stat(file.fd)).size;
+        if (size <= 0 || size > 1024 * 1024) {
+          throw new Error('Invalid list size');
+        }
+        const data = new ArrayBuffer(size);
+        if (await fileIo.read(file.fd, data) !== size) {
+          throw new Error('Incomplete list');
+        }
+        content = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(data));
+      } finally {
+        await fileIo.close(file);
+      }
+      const apps = deviceAppChoices(content, VPN_BUNDLE_NAME);
+      if (apps.length === 0) {
+        throw new Error('Empty list');
+      }
+      this.importedApps = apps;
+      this.appChoices = this.mergeAppChoices(this.appChoices.filter((app: AppSplitEntry) =>
+        app.enabled || this.appSplitList.some((entry: AppSplitEntry) => entry.bundle === app.bundle)));
+      this.appSearch = '';
+      this.choicesFeedback = '';
+    } catch (_) {
+      this.choicesFeedback = this.tri('Select a UTF-8 JSON app list with bundleName and label.',
+        '请选择含 bundleName 和 label 的 UTF-8 JSON 应用清单。', '請選擇含 bundleName 和 label 的 UTF-8 JSON 應用程式清單。');
+    }
+  }
+
+  private visibleAppChoices(): AppSplitEntry[] {
+    const search = sharedBundleName(this.appSearch).toLowerCase();
+    return this.appChoices.filter((app: AppSplitEntry) =>
+      app.bundle.toLowerCase().includes(search) || app.name.toLowerCase().includes(search));
+  }
+
+  private newAppBundle(): string {
+    const bundle = sharedBundleName(this.appSearch);
+    return bundle !== VPN_BUNDLE_NAME && isValidBundleName(bundle) &&
+      !this.appChoices.some((app: AppSplitEntry) => app.bundle === bundle) ? bundle : '';
+  }
+
+  private toggleChoice(app: AppSplitEntry): void {
+    this.choicesFeedback = '';
+    const next: AppSplitEntry = { bundle: app.bundle, name: app.name, enabled: !app.enabled };
+    this.appChoices = this.appChoices.map((entry: AppSplitEntry) => entry.bundle === app.bundle ? next : entry);
+  }
+
+  private canChooseHTTPS(): boolean {
+    return !this.proxyModeEnabled && this.appSplitMode !== 'bypass' && this.appTunnelAvailable && this.appTunnelEnabled;
+  }
+
+  private saveAppChoices(): void {
+    const existing = new Set(this.appSplitList.map((entry: AppSplitEntry) => entry.bundle));
+    const selected = this.appChoices.filter((app: AppSplitEntry) => app.enabled || existing.has(app.bundle));
+    if (selected.length > APP_SPLIT_MAX_BUNDLES) {
+      this.choicesFeedback = this.t('appSplitLimitReached', APP_SPLIT_MAX_BUNDLES);
+      return;
+    }
+    const before = this.appSplitList;
+    const mode = this.appSplitMode;
+    this.appSplitList = selected;
+    if (mode === 'off') {
+      this.appSplitMode = 'only';
+    }
+    if (this.canChooseHTTPS() && this.choicesHTTPS !== this.httpsPathsEnabled) {
+      if (!this.saveHTTPSPaths(this.choicesHTTPS)) {
+        this.appSplitList = before;
+        this.appSplitMode = mode;
+        this.savePersistState(true);
+        this.choicesFeedback = this.httpsPathsFeedback;
+        return;
+      }
+    } else if (!this.savePersistState(true) || !this.writeAppSplitFile()) {
+      this.appSplitList = before;
+      this.appSplitMode = mode;
+      this.savePersistState(true);
+      this.choicesFeedback = this.tri('Could not save app selection.', '无法保存应用列表。', '無法儲存應用程式清單。');
+      return;
+    }
+    this.httpsPathsFeedback = '';
+    this.meStack.pop();
+  }
+
+  @Builder
+  private AppChoicesPage() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Text(this.appSplitMode !== 'bypass' ? this.tri('Only proxy checked apps', '仅代理勾选的应用', '僅代理勾選的應用程式') :
+          this.tri('Bypass selected apps', '勾选的应用不走代理', '勾選的應用程式不走代理'))
+          .fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor()).layoutWeight(1)
+        this.SectionActionButton(this.tri('Import list', '导入清单', '匯入清單'),
+          this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => this.importAppChoices())
+      }.width('100%')
+      Text(this.tri('Copy a share link in AppGallery and paste it below. HarmonyOS restricts access to the installed app list.',
+        '在应用市场分享应用，复制链接后粘贴到下方即可添加。系统限制直接读取已安装应用。',
+        '在應用程式商店分享應用程式，複製連結後貼到下方即可新增。系統限制直接讀取已安裝的應用程式。'))
+        .fontSize(12).lineHeight(18).fontColor(this.secondaryTextColor()).width('100%')
+      TextInput({ text: this.appSearch, placeholder: this.tri('Search or paste a link', '搜索应用或粘贴链接', '搜尋應用程式或貼上連結') })
+        .backgroundColor(this.cardSurfaceTone()).fontSize(15).cancelButton({ style: CancelButtonStyle.INPUT })
+        .onChange((value: string) => { this.appSearch = value; })
+      if (this.newAppBundle().length > 0) {
+        Button('＋ ' + this.newAppBundle()).fontSize(14).width('100%')
+          .fontColor(this.selectedChipTextTone()).backgroundColor(this.coolChipSurfaceTone())
+          .onClick(() => {
+            const entry: AppSplitEntry = { bundle: this.newAppBundle(), name: '', enabled: true };
+            this.appChoices = [entry].concat(this.appChoices);
+            this.appSearch = '';
+          })
+      }
+      if (this.visibleAppChoices().length === 0 && this.newAppBundle().length === 0) {
+        Text(this.tri('No apps to show', '暂无匹配的应用', '暫無符合的應用程式'))
+          .fontColor(this.mutedTextColor()).fontSize(14).margin({ top: 12 })
+      }
+      List({ space: 6 }) {
+        ForEach(this.visibleAppChoices(), (app: AppSplitEntry) => {
+          ListItem() {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(this.appSplitDisplayName(app)).fontColor(this.primaryTextColor()).fontSize(15).maxLines(2)
+                if (app.name.length > 0) {
+                  Text(app.bundle).fontSize(12).fontColor(this.secondaryTextColor()).maxLines(2)
+                }
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+              Checkbox().select(app.enabled).hitTestBehavior(HitTestMode.None)
+            }
+            .width('100%').padding(12).backgroundColor(this.cardSurfaceTone()).borderRadius(14)
+            .onClick(() => this.toggleChoice(app))
+          }
+        }, (app: AppSplitEntry) => `${app.bundle}:${app.enabled}:${app.name}`)
+      }.layoutWeight(1).width('100%')
+      if (this.canChooseHTTPS()) {
+        Row({ space: 10 }) {
+          Text(this.tri('HTTPS proxy for all checked apps (requires certificate)',
+            '为全部勾选应用代理 HTTPS（需安装证书）', '為全部勾選應用程式代理 HTTPS（需安裝憑證）'))
+            .layoutWeight(1).fontSize(14).fontColor(this.primaryTextColor())
+          Checkbox().select(this.choicesHTTPS).onChange((on: boolean) => {
+            this.choicesHTTPS = on;
+            this.choicesFeedback = '';
+          })
+        }.width('100%')
+      }
+      if (this.choicesFeedback.length > 0) {
+        Text(this.choicesFeedback).fontSize(13).fontColor(this.secondaryTextColor()).width('100%')
+      }
+      Button(`${this.tri('Save', '保存', '儲存')} · ${this.appChoices.filter((item: AppSplitEntry) => item.enabled).length}`)
+        .width('100%').backgroundColor(this.actionTone()).fontColor(Color.White)
+        .enabled((this.appSplitMode !== 'off' && (!this.canChooseHTTPS() || !this.choicesHTTPS)) ||
+          this.appChoices.some((item: AppSplitEntry) => item.enabled))
+        .onClick(() => this.saveAppChoices())
+    }
+    .width('100%').height('100%')
+    .padding({ left: 16, right: 16, top: 8, bottom: Math.max(16, this.avoidPaddingBottom) })
   }
 
   private openAppSplitAddSheet(): void {
@@ -10308,6 +10562,10 @@ struct Index {
         .border({ width: 1, color: this.cardBorderTone() })
         .shadow({ radius: 12, color: this.cardShadowTone() })
 
+        Button(this.appSplitMode === 'off' ? this.tri('Choose apps to proxy', '选择要代理的应用', '選擇要代理的應用程式') :
+          this.appChoicesTitle()).width('100%').height(42).fontSize(15)
+          .backgroundColor(this.coolChipSurfaceTone()).fontColor(this.selectedChipTextTone())
+          .onClick(() => this.openAppChoices())
         this.SettingsGroupTitle({ text: this.t('appSplitListTitle', this.appSplitList.length) })
 
         if (this.appSplitList.length === 0) {
@@ -10395,12 +10653,12 @@ struct Index {
       Column() {
         Row() {
           this.AppSplitFieldLabel(this.t('appSplitBundleLabel'))
-          TextInput({ text: this.appSplitBundleInput, placeholder: this.t('appSplitBundlePlaceholder') })
+          TextInput({ text: this.appSplitBundleInput, placeholder: this.tri('Bundle or AppGallery link', '包名或应用市场分享链接', '套件名稱或商店分享連結') })
             .layoutWeight(1)
             .fontSize(15)
             .backgroundColor(Color.Transparent)
             .onChange((value: string) => {
-              this.appSplitBundleInput = value;
+              this.appSplitBundleInput = sharedBundleName(value);
               this.appSplitAddError = '';
             })
             .onBlur(() => {
@@ -10742,11 +11000,14 @@ struct Index {
   private NetworkActivityEntry(item: NetworkRequestActivity) {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        Text(item.method)
+        Text(`${item.https ? 'HTTPS' : 'HTTP'} · ${item.method}`)
+          .maxLines(1)
+          .constraintSize({ maxWidth: '42%' })
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.primaryTextColor())
-        Text(this.formatQueryTimestamp(item.ts))
+        Text(this.formatQueryTimestamp(item.ts).slice(5))
           .fontSize(12)
           .fontColor(this.mutedTextColor())
           .layoutWeight(1)
@@ -10761,18 +11022,32 @@ struct Index {
         .fontColor(this.primaryTextColor())
         .wordBreak(WordBreak.BREAK_ALL)
         .textSelectable(TextSelectableMode.SELECTABLE_UNFOCUSABLE)
-      if (item.https) {
-        Row() {
-          Blank()
+      Row({ space: 8 }) {
+        Text((this.requestSort === 'count' ? this.tri('Total ', '共 ', '共 ') : '') + formatTraffic(item.bytes))
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.accentBlueTone())
+        if (this.requestSort === 'count') {
+          Text(this.tri(item.count === 1 ? '· 1 request' : `· ${item.count} requests`, `· ${item.count} 次`, `· ${item.count} 次`))
+            .fontSize(13).fontColor(this.secondaryTextColor())
+        }
+        Blank()
+        if (item.https) {
           this.SectionActionButton(item.blocked ? this.tri('Allow path', '放行路径', '允許路徑') :
             this.tri('Block path', '拦截路径', '封鎖路徑'),
             this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => this.saveHTTPSActivityRule(item.url, item.blocked))
         }
-        .width('100%')
       }
+      .width('100%')
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+  }
+
+  private sortTitle(mode: RequestSort): string {
+    if (mode === 'traffic') {
+      return this.tri('Traffic', '传输流量', '傳輸流量');
+    }
+    return mode === 'count' ? this.tri('Count', '请求次数', '請求次數') :
+      this.tri('Time', '请求时间', '請求時間');
   }
 
   @Builder
@@ -10793,6 +11068,40 @@ struct Index {
         this.HTTPSCloseButton(() => { this.showNetworkActivity = false; })
       }
       .width('100%')
+      Row({ space: 12 }) {
+        Button(this.sortTitle(this.requestSort) + ' ↓')
+          .height(36).fontSize(12).borderRadius(14)
+          .fontColor(this.selectedChipTextTone()).backgroundColor(this.coolChipSurfaceTone())
+          .bindMenu([
+            { value: this.sortTitle('time'), action: () => { this.requestSort = 'time'; } },
+            { value: this.sortTitle('traffic'), action: () => { this.requestSort = 'traffic'; } },
+            { value: this.sortTitle('count'), action: () => { this.requestSort = 'count'; } }
+          ])
+        Blank()
+        this.SectionActionButton(this.t('export'), this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => {
+          this.exportNetworkActivity();
+        })
+        this.SectionActionButton(this.t('clearLogs'), '#B42318', this.warmChipSurfaceTone(), () => {
+          this.confirmClearNetworkActivity();
+        })
+      }
+      .width('100%')
+      if (this.recentNetworkRequests.length > 0) {
+        Text(this.requestSort === 'count' ?
+          this.tri('Grouped by method, URL and result. Time shows the latest request.',
+            '按方法、网址和放行或屏蔽结果合并，显示最近一次请求时间。',
+            '依方法、網址和允許或封鎖結果合併，顯示最近一次請求時間。') :
+          this.tri('Traffic counts request and response bodies. — means unavailable.',
+            '流量统计请求和响应正文，— 表示无法计量。', '流量統計請求與回應本文，— 表示無法計量。'))
+          .fontSize(12).fontColor(this.mutedTextColor()).width('100%')
+      }
+      if (this.networkActivityFeedback.length > 0) {
+        Text(this.networkActivityFeedback)
+          .fontSize(12)
+          .fontColor(this.accentBlueTone())
+          .fontWeight(FontWeight.Medium)
+          .width('100%')
+      }
       if (this.recentNetworkRequests.length === 0) {
         Text(this.tri('No HTTP(S) requests yet. Use a selected app with Full VPN running.',
           '暂无 HTTP(S) 请求。开启全量 VPN 后，在「仅代理」中使用所选应用。',
@@ -10802,7 +11111,7 @@ struct Index {
           .fontColor(this.secondaryTextColor())
       }
       List({ space: 10 }) {
-        ForEach(this.recentNetworkRequests, (item: NetworkRequestActivity) => {
+        ForEach(sortRequests(this.recentNetworkRequests, this.requestSort), (item: NetworkRequestActivity) => {
           ListItem() {
             Column() {
               this.NetworkActivityEntry(item)
@@ -10813,7 +11122,7 @@ struct Index {
             .backgroundColor(this.sheetSecondarySurfaceTone())
             .border({ width: 1, color: this.sheetBorderTone() })
           }
-        }, (item: NetworkRequestActivity) => item.key)
+        }, (item: NetworkRequestActivity) => `${this.requestSort}:${item.key}:${item.count}:${item.bytes}`)
       }
       .width('100%')
       .layoutWeight(1)
@@ -10849,11 +11158,26 @@ struct Index {
       .width('100%')
       .onClick(() => { this.showNetworkActivity = true; })
       Row({ space: 8 }) {
-        if (this.recentNetworkRequests.length > 0) {
-          this.RequestActivityBadge(false, 'network')
-          this.RequestActivityBadge(true, 'network')
-        }
+        this.RequestActivityBadge(false, 'network')
+        this.RequestActivityBadge(true, 'network')
         Blank()
+        Text(`${this.tri('Traffic', '流量', '流量')} ${trafficTotal(this.recentNetworkRequests)}`)
+          .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.selectedChipTextTone())
+          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+          .backgroundColor(this.coolChipSurfaceTone()).borderRadius(10)
+      }
+      .width('100%')
+      .onClick(() => { this.showNetworkActivity = true; })
+      Row({ space: 8 }) {
+        if (this.recentNetworkRequests.length > 0) {
+          Text(this.recentNetworkRequests[0].method)
+            .fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.secondaryTextColor())
+          Text(this.recentNetworkRequests[0].url)
+            .fontSize(13).fontColor(this.primaryTextColor()).layoutWeight(1).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        } else {
+          Blank()
+        }
         Button(this.httpsProxyConfigured() ? this.tri('HTTPS on', 'HTTPS 代理已开启', 'HTTPS 代理已開啟') :
           this.tri('HTTPS off', 'HTTPS 代理已关闭', 'HTTPS 代理已關閉'))
           .height(32)
@@ -10865,23 +11189,7 @@ struct Index {
           .onClick(() => this.showHTTPSProxyLocation())
       }
       .width('100%')
-      if (this.recentNetworkRequests.length > 0) {
-        Divider().color(this.cardBorderTone())
-        Row({ space: 8 }) {
-          Text(this.recentNetworkRequests[0].method)
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.secondaryTextColor())
-          Text(this.recentNetworkRequests[0].url)
-            .fontSize(13)
-            .fontColor(this.primaryTextColor())
-            .layoutWeight(1)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .width('100%')
-        .onClick(() => { this.showNetworkActivity = true; })
-      }
+      .onClick(() => { this.showNetworkActivity = true; })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -10891,7 +11199,10 @@ struct Index {
     .shadow({ radius: 14, color: this.cardShadowTone() })
     .bindSheet(this.showNetworkActivity, this.NetworkActivitySheet(), {
       height: '92%', backgroundColor: this.sheetSurfaceTone(), showClose: false,
-      onDisappear: () => { this.showNetworkActivity = false; }
+      onDisappear: () => {
+        this.showNetworkActivity = false;
+        this.networkActivityFeedback = '';
+      }
     })
   }
 
@@ -11546,6 +11857,7 @@ struct Index {
       case ME_PAGE_BACKGROUND: return this.tri('Background & notifications', '后台与通知', '背景與通知');
       case ME_PAGE_DIAGNOSTICS: return this.tri('Logs & diagnostics', '日志与诊断', '日誌與診斷');
       case ME_PAGE_SYNC: return this.tri('Sync & backup', '同步与备份', '同步與備份');
+      case ME_PAGE_RECOMMENDATIONS: return this.tri('Recommended apps', '应用推荐', '應用推薦');
       case ME_PAGE_ABOUT: return this.tri('About Home Cloud Shield', '关于栖云盾', '關於棲雲盾');
       case ME_PAGE_NETWORK: return this.tri('Network routing', '网络接管', '網路接管');
       case ME_PAGE_DNS: return this.tri('DNS resolution', 'DNS 解析', 'DNS 解析');
@@ -11614,11 +11926,13 @@ struct Index {
         .fontColor(this.primaryTextColor())
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Text(p.description)
-        .fontSize(11)
-        .fontColor(this.secondaryTextColor())
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (p.description) {
+        Text(p.description)
+          .fontSize(11)
+          .fontColor(this.secondaryTextColor())
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
     }
     .alignItems(HorizontalAlign.Start)
   }
@@ -11709,6 +12023,47 @@ struct Index {
     .alignItems(VerticalAlign.Center)
   }
 
+  private async openRecommendedApp(bundle: string): Promise<void> {
+    const url = `appgallery.huawei.com/app/detail?id=${bundle}&channelId=SHARE&source=appshare`;
+    try {
+      await this.getHostContext().startAbility({ action: 'ohos.want.action.appdetail', uri: `store://${url}` });
+    } catch (_) {
+      try {
+        await this.getHostContext().openLink(`https://${url}`);
+      } catch (_) {
+        try {
+          this.ensurePromptAction()?.showToast({ message: this.tri('Could not open AppGallery.',
+            '无法打开应用市场。', '無法開啟應用程式商店。') });
+        } catch (_) {
+        }
+      }
+    }
+  }
+
+  @Builder
+  private RecommendationRow(icon: Resource, name: string, bundle: string) {
+    Row({ space: 14 }) {
+      Image(icon).width(48).height(48).borderRadius(13).objectFit(ImageFit.Contain)
+      Text(name).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor()).layoutWeight(1)
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.secondaryTextColor()])
+    }
+    .width('100%').padding({ top: 16, bottom: 16 })
+    .onClick(() => this.openRecommendedApp(bundle))
+  }
+
+  @Builder
+  private AppRecommendations() {
+    Column() {
+      this.RecommendationRow($r('app.media.recommend_sonawave'), this.tri('SonaWave', '听澜盒', '聽瀾盒'), 'com.tlntin.sonawave')
+      Divider().color(this.cardBorderTone())
+      this.RecommendationRow($r('app.media.recommend_frp'), this.tri('frp Assistant', 'frp 助手', 'frp 助手'), 'com.tlntin.frp')
+      Divider().color(this.cardBorderTone())
+      this.RecommendationRow($r('app.media.recommend_home_cloud_box'), this.tri('Home Cloud Box', '栖云盒', '棲雲盒'), 'com.tlntin.homecloudbox')
+    }
+    .padding({ left: 20, right: 20, top: 4, bottom: 4 })
+    .width('100%').backgroundColor(this.cardSurfaceTone()).borderRadius(24)
+  }
+
   @Builder
   private MeManagement() {
     Column() {
@@ -11722,6 +12077,8 @@ struct Index {
       Divider().color(this.cardBorderTone())
       this.MeLink({ name: ME_PAGE_SYNC, icon: $r('sys.symbol.arrow_clockwise'),
         description: this.tri('Device sync, JSON import and export', '设备同步、JSON 导入与导出', '裝置同步、JSON 匯入與匯出') })
+      Divider().color(this.cardBorderTone())
+      this.MeLink({ name: ME_PAGE_RECOMMENDATIONS, icon: $r('sys.symbol.square_grid_2x2') })
     }
     .width('100%')
     .backgroundColor(this.cardSurfaceTone())
@@ -11898,6 +12255,8 @@ struct Index {
         } else if (name === ME_PAGE_SYNC) {
           this.ConfigSyncSettings()
           this.BackupSettings()
+        } else if (name === ME_PAGE_RECOMMENDATIONS) {
+          this.AppRecommendations()
         } else if (name === ME_PAGE_ABOUT) {
           this.MeAbout()
         } else if (name === ME_PAGE_NETWORK) {

@@ -12,11 +12,12 @@ export interface TunnelLogLabels {
 
 export function formatTunnelLine(line: string, labels: TunnelLogLabels): string {
   const fields = line.split('\t');
-  if ((fields.length !== 4 && fields.length !== 5) || fields[2] === 'dns') {
+  const sized = fields.length === 6 && (fields[1] === 'HTTP' || fields[1] === 'HTTPS') && /^\d+$/.test(fields[5]);
+  if ((fields.length !== 4 && fields.length !== 5 && !sized) || fields[2] === 'dns') {
     return '';
   }
   const action = fields[2] === 'blocked' ? labels.blocked : fields[2] === 'failed' ? labels.failed : labels.allowed;
-  const reason = fields.length === 5 ? ` (${fields[4]})` : '';
+  const reason = sized ? ` (${fields[4]}, ${fields[5]} B)` : fields.length === 5 ? ` (${fields[4]})` : '';
   return `${fields[0]} [TUN] ${fields[1].toUpperCase()} ${action} ${fields[3]}${reason}`;
 }
 

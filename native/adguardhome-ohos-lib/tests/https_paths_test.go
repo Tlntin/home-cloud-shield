@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -50,6 +51,9 @@ func TestHTTPSPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
 		io.WriteString(w, r.URL.RequestURI())
 	}))
 	origin.TLS = &tls.Config{Certificates: []tls.Certificate{cert, otherCert}}
@@ -69,6 +73,7 @@ func TestHTTPSPaths(t *testing.T) {
 		requestHost       string
 	}{
 		{"http1", host + "\n" + host + "/api/ads", "/api/feed?secret=123", false, mitmRoots, originRoots, 200, "HTTP/1.1", "GET test.example/api/feed", "", host},
+		{"upload", host, "/upload", true, mitmRoots, originRoots, 200, "HTTP/2.0", "POST test.example/upload", "", host},
 		{"http2", host, "/api/feed?secret=123", true, mitmRoots, originRoots, 200, "HTTP/2.0", "GET test.example/api/feed", "", host},
 		{"blocked", host + "/api/ads", "/api/ads?secret=123", true, mitmRoots, originRoots, 403, "HTTP/2.0", "GET test.example/api/ads", "", host},
 		{"bypass", otherHost, "/api/ads?secret=123", true, originRoots, originRoots, 200, "HTTP/2.0", "", "! hcs:custom\n|https://test.example/api/ads|", host},
@@ -131,7 +136,16 @@ func TestHTTPSPaths(t *testing.T) {
 			}
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-			resp, err := client.Get("https://" + tc.requestHost + tc.path)
+			var resp *http.Response
+			url := "https://" + tc.requestHost + tc.path
+			uploaded := 0
+			if tc.name == "upload" {
+				data := "secret body"
+				uploaded = len(data)
+				resp, err = client.Post(url, "text/plain", strings.NewReader(data))
+			} else {
+				resp, err = client.Get(url)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -141,7 +155,17 @@ func TestHTTPSPaths(t *testing.T) {
 				(tc.status == 200 && string(body) != tc.path) {
 				t.Fatalf("response %d %s %q, error %v", resp.StatusCode, resp.Proto, body, err)
 			}
+			if tc.log != "" && tc.status == 200 {
+				tc.log += fmt.Sprintf("\t%d\n", uploaded+len(body))
+			} else if tc.status == 403 {
+				tc.log += "\t0\n"
+			}
 			logged, err := os.ReadFile(logPath)
+			// The client can receive the final body before the handler returns.
+			for i := 0; i < 100 && tc.log != "" && !strings.Contains(string(logged), tc.log); i++ {
+				time.Sleep(time.Millisecond)
+				logged, err = os.ReadFile(logPath)
+			}
 			if err != nil || strings.Contains(string(logged), "secret") ||
 				(tc.log == "" && strings.Contains(string(logged), "\tHTTPS\t")) ||
 				(tc.log != "" && !strings.Contains(string(logged), tc.log)) {
