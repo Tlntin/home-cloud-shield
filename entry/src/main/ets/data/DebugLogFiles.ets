@@ -42,6 +42,23 @@ function indexFile(file: fileIo.File, size: number, store: relationalStore.RdbSt
       }
     }
   };
+  visitLines(file, size, (line: string) => {
+    const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)[ \t]/.exec(line);
+    if (match === null) {
+      if (labels === undefined && timestamp >= cutoff) {
+        message += '\n' + line;
+      }
+      return;
+    }
+    flushRecord();
+    timestamp = Date.parse(match[1]);
+    message = labels === undefined ? line : formatTunnelLine(line, labels);
+  });
+  flushRecord();
+  writeRows();
+}
+
+function visitLines(file: fileIo.File, size: number, visit: (line: string) => void): void {
   const decoder = util.TextDecoder.create('utf-8');
   const buffer = new ArrayBuffer(64 * 1024);
   let tail = '';
@@ -56,21 +73,10 @@ function indexFile(file: fileIo.File, size: number, store: relationalStore.RdbSt
     tail = lines.pop() ?? '';
     for (const raw of lines) {
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-      const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)[ \t]/.exec(line);
-      if (match === null) {
-        if (labels === undefined && timestamp >= cutoff) {
-          message += '\n' + line;
-        }
-        continue;
-      }
-      flushRecord();
-      timestamp = Date.parse(match[1]);
-      message = labels === undefined ? line : formatTunnelLine(line, labels);
+      visit(line);
     }
   }
   // Both writers terminate each record with LF. Discard an unfinished last line.
-  flushRecord();
-  writeRows();
 }
 
 function openLog(path: string): fileIo.File | undefined {
@@ -85,6 +91,14 @@ function openLog(path: string): fileIo.File | undefined {
 }
 
 export function indexHistory(path: string, store: relationalStore.RdbStore, cutoff: number, labels?: TunnelLogLabels): void {
+  visitLogFiles(path, (file: fileIo.File, size: number) => indexFile(file, size, store, cutoff, labels));
+}
+
+export function visitHistoryLines(path: string, visit: (line: string) => void): void {
+  visitLogFiles(path, (file: fileIo.File, size: number) => visitLines(file, size, visit));
+}
+
+function visitLogFiles(path: string, visit: (file: fileIo.File, size: number) => void): void {
   // Pin the active inode and its byte count before listing archives. A concurrent
   // rename can expose it under both names, and a busy writer can keep appending.
   const active = openLog(path);
@@ -96,7 +110,7 @@ export function indexHistory(path: string, store: relationalStore.RdbStore, cuto
         try {
           const stat = fileIo.statSync(file.fd);
           if (stat.ino !== snapshot?.ino) {
-            indexFile(file, stat.size, store, cutoff, labels);
+            visit(file, stat.size);
           }
         } finally {
           fileIo.closeSync(file);
@@ -104,7 +118,7 @@ export function indexHistory(path: string, store: relationalStore.RdbStore, cuto
       }
     }
     if (active && snapshot) {
-      indexFile(active, snapshot.size, store, cutoff, labels);
+      visit(active, snapshot.size);
     }
   } finally {
     if (active) {

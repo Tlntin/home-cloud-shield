@@ -36,31 +36,49 @@ export function migrateHTTPSInspection(text: string): HTTPSInspectionMigration |
   return { hosts: Array.from(hosts), rules: Array.from(rules) };
 }
 
+export function parseNetworkRequest(line: string, cutoff: number): NetworkRequestActivity | undefined {
+  const fields: string[] = line.split('\t');
+  if ((fields.length !== 5 && fields.length !== 6) || (fields[1] !== 'HTTP' && fields[1] !== 'HTTPS') ||
+    (fields[2] !== 'allowed' && fields[2] !== 'blocked')) {
+    return undefined;
+  }
+  const ts: number = Date.parse(fields[0]);
+  const request: RegExpMatchArray | null = fields[4].match(/^([!-~]+) ((?:[a-z0-9.-]+|\[[a-z0-9:.%_-]+\])(?::[0-9]+)?\/[^?#\s]*)$/);
+  if (!Number.isFinite(ts) || ts < cutoff || request === null) {
+    return undefined;
+  }
+  const bytes = fields.length === 6 && /^\d+$/.test(fields[5]) ? Number(fields[5]) : -1;
+  if (fields.length === 6 && (!Number.isSafeInteger(bytes) || bytes < 0)) {
+    return undefined;
+  }
+  const https = fields[1] === 'HTTPS';
+  return { key: line, ts: ts, url: `${https ? 'https' : 'http'}://${request[2]}`, method: request[1],
+    blocked: fields[2] === 'blocked', https: https, bytes: bytes, count: 1 };
+}
+
 export function readNetworkActivity(lines: string[], cutoff: number, limit: number): NetworkRequestActivity[] {
   const entries: NetworkRequestActivity[] = [];
   const repetitions: Map<string, number> = new Map<string, number>();
   for (let i = lines.length - 1; i >= 0; i--) {
-    const fields: string[] = lines[i].split('\t');
-    if ((fields.length !== 5 && fields.length !== 6) || (fields[1] !== 'HTTP' && fields[1] !== 'HTTPS') ||
-      (fields[2] !== 'allowed' && fields[2] !== 'blocked')) {
-      continue;
+    const item = parseNetworkRequest(lines[i], cutoff);
+    if (item !== undefined) {
+      const repetition = repetitions.get(lines[i]) ?? 0;
+      repetitions.set(lines[i], repetition + 1);
+      item.key = `${repetition}:${lines[i]}`;
+      entries.push(item);
     }
-    const ts: number = Date.parse(fields[0]);
-    const request: RegExpMatchArray | null = fields[4].match(/^([!-~]+) ((?:[a-z0-9.-]+|\[[a-z0-9:.%_-]+\])(?::[0-9]+)?\/[^?#\s]*)$/);
-    if (!Number.isFinite(ts) || ts < cutoff || request === null) {
-      continue;
-    }
-    const bytes = fields.length === 6 && /^\d+$/.test(fields[5]) ? Number(fields[5]) : -1;
-    if (fields.length === 6 && (!Number.isSafeInteger(bytes) || bytes < 0)) {
-      continue;
-    }
-    const repetition: number = repetitions.get(lines[i]) ?? 0;
-    repetitions.set(lines[i], repetition + 1);
-    const https: boolean = fields[1] === 'HTTPS';
-    entries.push({ key: `${repetition}:${lines[i]}`, ts: ts, url: `${https ? 'https' : 'http'}://${request[2]}`,
-      method: request[1], blocked: fields[2] === 'blocked', https: https, bytes: bytes, count: 1 });
   }
   return entries.sort((a, b) => b.ts - a.ts).slice(0, limit);
+}
+
+export const REQUEST_PAGE_SIZE = 100;
+
+export function requestPageCount(total: number): number {
+  return Math.max(1, Math.ceil(total / REQUEST_PAGE_SIZE));
+}
+
+export function requestPageIndex(page: number, total: number): number {
+  return Math.min(Math.max(0, page), requestPageCount(total) - 1);
 }
 
 export type RequestSort = 'time' | 'traffic' | 'count';

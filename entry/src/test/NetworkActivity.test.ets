@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@ohos/hypium';
-import { formatTraffic, readNetworkActivity, sortRequests, trafficTotal } from '../main/ets/data/HTTPSActivity';
+import { formatTraffic, readNetworkActivity, requestPageCount, requestPageIndex, sortRequests,
+  trafficTotal } from '../main/ets/data/HTTPSActivity';
 import { deviceAppChoices, sharedBundleName } from '../main/ets/data/AppSplit';
 
 export default function networkActivityTest() {
@@ -34,6 +35,17 @@ export default function networkActivityTest() {
       expect(formatTraffic(-1)).assertEqual('—');
       expect(formatTraffic(1572864)).assertEqual('1.5 MB');
       expect(formatTraffic(1320702444)).assertEqual('1.23 GB');
+    });
+
+    it('clamps shared DNS and HTTP pages at boundaries and after clearing or grouping', 0, () => {
+      expect(requestPageCount(0)).assertEqual(1);
+      expect(requestPageCount(100)).assertEqual(1);
+      expect(requestPageCount(101)).assertEqual(2);
+      expect(requestPageCount(237)).assertEqual(3);
+      expect(requestPageIndex(-1, 237)).assertEqual(0);
+      expect(requestPageIndex(2, 237)).assertEqual(2);
+      expect(requestPageIndex(2, 200)).assertEqual(1);
+      expect(requestPageIndex(2, 0)).assertEqual(0);
     });
 
     it('extracts a shared bundle and imports unique apps without selecting them', 0, () => {

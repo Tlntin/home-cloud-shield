@@ -18,7 +18,9 @@ import { webview } from '@kit.ArkWeb';
 import { taskpool, util } from '@kit.ArkTS';
 import { formatTunnelLine, TunnelLogLabels } from '../data/DebugLogFiles';
 import { formatHTTPSURLRule, HTTPSInspectionMigration, NetworkRequestActivity, migrateHTTPSInspection, readNetworkActivity,
-  formatTraffic, RequestSort, sortRequests, trafficTotal, withoutHTTPSURLRules } from '../data/HTTPSActivity';
+  formatTraffic, REQUEST_PAGE_SIZE, requestPageCount, requestPageIndex, RequestSort, sortRequests, trafficTotal,
+  withoutHTTPSURLRules } from '../data/HTTPSActivity';
+import { discardRequestHistory, exportRequestHistory, readRequestPage, RequestPage } from '../data/NetworkHistory';
 import { writeDebugHistory } from '../data/DebugLogExport';
 import { dnsLogDb, DnsLogRow, DnsLogSummary } from '../data/DnsLogDb';
 import { dnsStats } from '../data/DnsStats';
@@ -80,7 +82,6 @@ const AGH_SCHEMA_VERSION = 29;
 // can grow to tens of thousands of lines; parsing all every refresh tick and
 // rendering them at once freezes the UI), and how many to show per page.
 const MAX_QUERY_EVENTS = 2000;
-const DNS_PAGE_SIZE = 100;
 // The recent-rows window (leaderboard source) is only re-queried when new rows
 // were ingested AND at least this long has passed since the last fetch — pulling
 // 2000 rows out of SQLite every 1.2s tick is what froze the UI on big tables.
@@ -1096,6 +1097,14 @@ struct Index {
   @State requestSort: RequestSort = 'time';
   @State networkActivityFeedback: string = '';
   @State recentNetworkRequests: NetworkRequestActivity[] = [];
+  @State requestHistory: RequestPage = { total: 0, groups: 0, page: 0, rows: [] };
+  @State requestLoading: boolean = false;
+  @State requestExporting: boolean = false;
+  @State requestHistoryFailed: boolean = false;
+  @State requestHistoryChanged: boolean = false;
+  private requestSequence = new taskpool.SequenceRunner();
+  private requestRevision: number = 0;
+  private requestScroller: Scroller = new Scroller();
   private networkActivityClearBefore: number = 0;
   private appTunnelAvailable: boolean = vpnclientbridge.appTunnelAvailable();
   @State appChoices: AppSplitEntry[] = [];
@@ -4463,13 +4472,13 @@ struct Index {
   // comes from SQL over the whole table, so it's correct regardless of which page
   // is currently loaded.
   private dnsTotalPages(): number {
-    return Math.max(1, Math.ceil(this.dnsFilteredCount / DNS_PAGE_SIZE));
+    return requestPageCount(this.dnsFilteredCount);
   }
 
   // Current page index, clamped into range (the filtered set can shrink when a
   // filter/search is applied while on a later page).
   private clampedDnsPage(): number {
-    return Math.min(Math.max(0, this.dnsPage), this.dnsTotalPages() - 1);
+    return requestPageIndex(this.dnsPage, this.dnsFilteredCount);
   }
 
   // The current page of events. queryEvents already holds exactly the SQL page for
@@ -4787,32 +4796,122 @@ struct Index {
     }
   }
 
-  private networkActivityText(): string {
-    return this.recentNetworkRequests.map((item: NetworkRequestActivity) => {
-      const action: string = this.t(item.blocked ? 'blockedTag' : 'allowedTag');
-      return `${this.formatQueryTimestamp(item.ts)}\t${action}\t${item.method}\t${item.url}\t${formatTraffic(item.bytes)}`;
-    }).join('\n');
+  private openRequestHistory(): void {
+    this.refreshDebugLog();
+    this.showNetworkActivity = true;
+    this.loadRequestPage(0, this.requestSort, true);
+  }
+
+  private refreshRequestHistory(): void {
+    this.refreshDebugLog();
+    this.requestScroller.scrollEdge(Edge.Top);
+    this.loadRequestPage(0, this.requestSort, true);
+  }
+
+  private closeRequestHistory(): void {
+    this.requestRevision++;
+    this.showNetworkActivity = false;
+    this.requestHistory = { total: 0, groups: 0, page: 0, rows: [] };
+    this.requestLoading = false;
+    this.requestExporting = false;
+    this.networkActivityFeedback = '';
+    this.requestSequence.execute(new taskpool.Task(discardRequestHistory)).catch(() => {});
+  }
+
+  private async loadRequestPage(page: number, sort: RequestSort, rebuild: boolean = false): Promise<void> {
+    const revision = ++this.requestRevision;
+    this.requestLoading = true;
+    this.networkActivityFeedback = '';
+    const cutoff = Math.max(logCutoff(this.logRetentionDays), this.networkActivityClearBefore);
+    try {
+      const refresh = rebuild || this.requestHistoryFailed;
+      if (refresh) {
+        this.requestHistoryChanged = false;
+      }
+      const task = new taskpool.Task(readRequestPage, this.appTunnelLogFilePath, cutoff, sort, page, refresh);
+      const result = await this.requestSequence.execute(task) as RequestPage;
+      if (revision !== this.requestRevision) {
+        return;
+      }
+      this.requestSort = sort;
+      this.requestHistory = result;
+      this.requestHistoryFailed = false;
+      if (!rebuild) {
+        this.requestScroller.scrollEdge(Edge.Top);
+      }
+    } catch (_) {
+      if (revision === this.requestRevision) {
+        const preview = sortRequests(this.recentNetworkRequests, sort);
+        this.requestHistory = { total: this.recentNetworkRequests.length, groups: preview.length, page: 0, rows: preview };
+        this.requestSort = sort;
+        this.requestHistoryFailed = true;
+        this.networkActivityFeedback = this.tri('History unavailable. Showing preview only. Tap refresh to retry.',
+          '历史读取失败，当前仅显示预览。请点击刷新重试。', '歷史讀取失敗，目前僅顯示預覽。請點擊重新整理重試。');
+      }
+    } finally {
+      if (revision === this.requestRevision) {
+        this.requestLoading = false;
+      }
+    }
+  }
+
+  private requestHistoryLabel(): string {
+    if (this.requestLoading) {
+      return this.tri('Loading history…', '正在读取历史请求…', '正在讀取歷史請求…');
+    }
+    const total = this.requestHistory.total;
+    const groups = this.requestHistory.groups;
+    const label = this.tri(`${total} requests`, `共 ${total} 条`, `共 ${total} 筆`);
+    return this.requestSort === 'count' ? label + this.tri(` · ${groups} groups`, ` · ${groups} 组`, ` · ${groups} 組`) : label;
   }
 
   private async exportNetworkActivity(): Promise<void> {
-    const content: string = this.networkActivityText();
-    if (content.length === 0) {
+    if (this.requestExporting || this.requestLoading) {
+      return;
+    }
+    if (this.requestHistoryFailed) {
+      this.networkActivityFeedback = this.tri('Refresh history before exporting.',
+        '请先刷新历史请求，再导出。', '請先重新整理歷史請求，再匯出。');
+      return;
+    }
+    if (this.requestHistory.total === 0) {
       this.networkActivityFeedback = this.tri('No requests to export', '没有可导出的请求', '沒有可匯出的請求');
       return;
     }
+    const revision = this.requestRevision;
+    const id = util.generateRandomUUID(true);
+    const snapshot = `${this.getHostContext().cacheDir}/http_requests_${id}.txt`;
+    this.requestExporting = true;
+    this.networkActivityFeedback = this.tri('Preparing history…', '正在整理历史请求…', '正在整理歷史請求…');
     try {
-      const name: string | undefined = await this.exportTextToDownloadDirectory('http_requests', 'txt', content);
-      this.networkActivityFeedback = name === undefined ? this.exportCanceledMessage() : this.exportSuccessMessage(name);
+      await this.requestSequence.execute(new taskpool.Task(exportRequestHistory, snapshot,
+        this.t('allowedTag'), this.t('blockedTag')));
+      if (revision !== this.requestRevision) {
+        return;
+      }
+      const name = await this.saveHistoryFile(snapshot, 'http_requests', id);
+      if (revision === this.requestRevision) {
+        this.networkActivityFeedback = name === undefined ? this.exportCanceledMessage() : this.exportSuccessMessage(name);
+      }
     } catch (err) {
-      this.networkActivityFeedback = this.errorMessage(err);
+      if (revision === this.requestRevision) {
+        this.networkActivityFeedback = this.errorMessage(err);
+      }
+    } finally {
+      if (revision === this.requestRevision) {
+        this.requestExporting = false;
+      }
+      if (fileIo.accessSync(snapshot)) {
+        fileIo.unlinkSync(snapshot);
+      }
     }
   }
 
   private confirmClearNetworkActivity(): void {
     this.getUIContext().showAlertDialog({
-      message: this.tri('Clear recent HTTP(S) requests and reset the counts? The diagnostics log follows its retention settings.',
-        '清理最近 HTTP(S) 请求并重置计数？调试日志按其保留设置管理。',
-        '清理最近 HTTP(S) 請求並重設計數？除錯記錄依其保留設定管理。'),
+      message: this.tri('Clear all HTTP(S) request pages and reset the counts? The diagnostics log follows its retention settings.',
+        '清理所有页的 HTTP(S) 请求并重置计数？调试日志按其保留设置管理。',
+        '清理所有頁的 HTTP(S) 請求並重設計數？除錯記錄依其保留設定管理。'),
       buttons: [
         { value: this.t('cancel'), action: () => {} },
         {
@@ -4825,6 +4924,8 @@ struct Index {
             }
             this.networkActivityClearBefore = cutoff;
             this.recentNetworkRequests = [];
+            this.requestHistory = { total: 0, groups: 0, page: 0, rows: [] };
+            this.loadRequestPage(0, this.requestSort, true);
             this.networkActivityFeedback = this.tri('Recent requests cleared', '已清理最近请求', '已清理最近請求');
           }
         }
@@ -4892,6 +4993,25 @@ struct Index {
     });
   }
 
+  private async saveHistoryFile(snapshot: string, prefix: string, id: string): Promise<string | undefined> {
+    const dir = await this.pickDownloadDirectory();
+    if (dir === undefined) {
+      return undefined;
+    }
+    const name = `${prefix}_${this.exportFileTimestamp()}`;
+    const fileName = fileIo.accessSync(`${dir}/${name}.txt`) ? `${name}_${id}.txt` : `${name}.txt`;
+    const destination = `${dir}/${fileName}`;
+    try {
+      await fileIo.copyFile(snapshot, destination);
+    } catch (err) {
+      if (fileIo.accessSync(destination)) {
+        fileIo.unlinkSync(destination);
+      }
+      throw err as Error;
+    }
+    return fileName;
+  }
+
   private async exportDebugLogs(): Promise<void> {
     if (this.exportingDebugLogs) {
       return;
@@ -4909,21 +5029,10 @@ struct Index {
         this.debugSheetFeedbackText = this.t('noDebugLogsToExport');
         return;
       }
-      const dir = await this.pickDownloadDirectory();
-      if (dir === undefined) {
+      const fileName = await this.saveHistoryFile(snapshot, 'debug_log', id);
+      if (fileName === undefined) {
         this.debugSheetFeedbackText = this.exportCanceledMessage();
         return;
-      }
-      const name = `debug_log_${this.exportFileTimestamp()}`;
-      const fileName = fileIo.accessSync(`${dir}/${name}.txt`) ? `${name}_${id}.txt` : `${name}.txt`;
-      const destination = `${dir}/${fileName}`;
-      try {
-        await fileIo.copyFile(snapshot, destination);
-      } catch (err) {
-        if (fileIo.accessSync(destination)) {
-          fileIo.unlinkSync(destination);
-        }
-        throw err as Error;
       }
       this.debugSheetFeedbackText = this.exportSuccessMessage(fileName);
       this.keepAliveStatusText = this.t('debugLogsExportedStatus', fileName);
@@ -5159,6 +5268,9 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    if (this.showNetworkActivity) {
+      this.closeRequestHistory();
+    }
     configSync.detach(this.onConfigSyncAvailable);
     this.stopRefreshTimer();
     this.stopLogMaintenanceTimer();
@@ -6131,9 +6243,8 @@ struct Index {
         const queryKey: string = `${filter}|${search}|${this.dnsPage}`;
         if (ingested > 0 || pruned || queryKey !== this.dnsLoadedQueryKey) {
           const count: number = await dnsLogDb.countFor(filter, search);
-          const totalPages: number = Math.max(1, Math.ceil(count / DNS_PAGE_SIZE));
-          const page: number = Math.min(Math.max(0, this.dnsPage), totalPages - 1);
-          const rows: DnsLogRow[] = await dnsLogDb.page(filter, search, DNS_PAGE_SIZE, page * DNS_PAGE_SIZE);
+          const page: number = requestPageIndex(this.dnsPage, count);
+          const rows: DnsLogRow[] = await dnsLogDb.page(filter, search, REQUEST_PAGE_SIZE, page * REQUEST_PAGE_SIZE);
           this.dnsFilteredCount = count;
           this.queryEvents = rows.map((r: DnsLogRow) => this.rowToEntry(r));
           this.dnsLoadedQueryKey = queryKey;
@@ -6364,11 +6475,16 @@ struct Index {
       index -= 1;
     }
     const connections = this.logPreviewTail(this.appTunnelLogFilePath).split('\n');
+    // A writer may still be appending the final line. History also requires LF.
+    connections.pop();
     const recent: NetworkRequestActivity[] = readNetworkActivity(connections,
       Math.max(cutoff, this.networkActivityClearBefore), 60);
     if (recent.length !== this.recentNetworkRequests.length || recent.some((item: NetworkRequestActivity, i: number) =>
       item.key !== this.recentNetworkRequests[i].key)) {
       this.recentNetworkRequests = recent;
+      if (this.showNetworkActivity) {
+        this.requestHistoryChanged = true;
+      }
     }
     const labels = this.tunnelLogLabels();
     let connectionCount = 0;
@@ -8474,6 +8590,52 @@ struct Index {
       })
   }
 
+  private pageIndex(http: boolean): number {
+    return http ? this.requestHistory.page : this.clampedDnsPage();
+  }
+
+  private pageCount(http: boolean): number {
+    return http ? requestPageCount(this.requestHistory.groups) : this.dnsTotalPages();
+  }
+
+  private changeRequestPage(http: boolean, delta: number): void {
+    const page = this.pageIndex(http) + delta;
+    if (page < 0 || page >= this.pageCount(http)) {
+      return;
+    }
+    if (http) {
+      this.loadRequestPage(page, this.requestSort);
+    } else {
+      this.dnsPage = page;
+      this.dnsListScroller.scrollEdge(Edge.Top);
+      this.refreshQueryLog();
+    }
+  }
+
+  @Builder
+  private RequestPager(http: boolean) {
+    if (this.pageCount(http) > 1) {
+      Row({ space: 12 }) {
+        Button(this.tri('Prev', '上一页', '上一頁'))
+          .fontSize(13).height(36).layoutWeight(1).borderRadius(12)
+          .enabled(this.pageIndex(http) > 0).opacity(this.pageIndex(http) > 0 ? 1 : 0.4)
+          .backgroundColor(this.coolChipSurfaceTone()).fontColor(this.primaryTextColor())
+          .onClick(() => this.changeRequestPage(http, -1))
+        Text(`${this.pageIndex(http) + 1} / ${this.pageCount(http)}`)
+          .fontSize(13).fontColor(this.secondaryTextColor()).textAlign(TextAlign.Center)
+        Button(this.tri('Next', '下一页', '下一頁'))
+          .fontSize(13).height(36).layoutWeight(1).borderRadius(12)
+          .enabled(this.pageIndex(http) + 1 < this.pageCount(http))
+          .opacity(this.pageIndex(http) + 1 < this.pageCount(http) ? 1 : 0.4)
+          .backgroundColor(this.coolChipSurfaceTone()).fontColor(this.primaryTextColor())
+          .onClick(() => this.changeRequestPage(http, 1))
+      }
+      .enabled(!http || (!this.requestLoading && !this.requestExporting))
+      .width('100%')
+      .padding({ top: 8 })
+    }
+  }
+
   @Builder
   private DnsRequestsSheet() {
     Column({ space: 14 }) {
@@ -8642,44 +8804,7 @@ struct Index {
         .cachedCount(8)
         .divider({ strokeWidth: 10, color: Color.Transparent })
 
-        if (this.dnsTotalPages() > 1) {
-          Row({ space: 12 }) {
-            Button(this.language === 'en' ? 'Prev' : (this.language === 'zhHant' ? '上一頁' : '上一页'))
-              .fontSize(13)
-              .height(36)
-              .layoutWeight(1)
-              .enabled(this.clampedDnsPage() > 0)
-              .opacity(this.clampedDnsPage() > 0 ? 1 : 0.4)
-              .backgroundColor(this.coolChipSurfaceTone())
-              .fontColor(this.primaryTextColor())
-              .borderRadius(12)
-              .onClick(() => {
-                this.dnsPage = Math.max(0, this.clampedDnsPage() - 1);
-                this.dnsListScroller.scrollEdge(Edge.Top);
-                this.refreshQueryLog();
-              })
-            Text(`${this.clampedDnsPage() + 1} / ${this.dnsTotalPages()}`)
-              .fontSize(13)
-              .fontColor(this.secondaryTextColor())
-              .textAlign(TextAlign.Center)
-            Button(this.language === 'en' ? 'Next' : (this.language === 'zhHant' ? '下一頁' : '下一页'))
-              .fontSize(13)
-              .height(36)
-              .layoutWeight(1)
-              .enabled(this.clampedDnsPage() < this.dnsTotalPages() - 1)
-              .opacity(this.clampedDnsPage() < this.dnsTotalPages() - 1 ? 1 : 0.4)
-              .backgroundColor(this.coolChipSurfaceTone())
-              .fontColor(this.primaryTextColor())
-              .borderRadius(12)
-              .onClick(() => {
-                this.dnsPage = Math.min(this.dnsTotalPages() - 1, this.clampedDnsPage() + 1);
-                this.dnsListScroller.scrollEdge(Edge.Top);
-                this.refreshQueryLog();
-              })
-          }
-          .width('100%')
-          .padding({ top: 8 })
-        }
+        this.RequestPager(false)
       }
     }
     .width('100%')
@@ -10881,7 +11006,8 @@ struct Index {
   @Builder
   private DnsRequestsCard() {
     Column({ space: 10 }) {
-      Row() {
+      Row({ space: 10 }) {
+        this.MeLinkIcon($r('sys.symbol.worldclock'))
         Column({ space: 3 }) {
           Text(this.t('recentDnsRequests'))
             .fontSize(18)
@@ -10966,7 +11092,7 @@ struct Index {
 
   private networkActivityCountLabel(): string {
     const count: number = this.recentNetworkRequests.length;
-    return this.tri(`Latest ${count} requests`, `最近 ${count} 条`, `最近 ${count} 筆`);
+    return this.tri(`Preview · ${count} requests`, `预览 · 最近 ${count} 条`, `預覽 · 最近 ${count} 筆`);
   }
 
   private networkActivityCount(blocked: boolean): number {
@@ -11059,7 +11185,7 @@ struct Index {
             .fontSize(22)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.primaryTextColor())
-          Text(this.networkActivityCountLabel())
+          Text(this.requestHistoryLabel())
             .fontSize(12)
             .fontColor(this.mutedTextColor())
         }
@@ -11073,10 +11199,16 @@ struct Index {
           .height(36).fontSize(12).borderRadius(14)
           .fontColor(this.selectedChipTextTone()).backgroundColor(this.coolChipSurfaceTone())
           .bindMenu([
-            { value: this.sortTitle('time'), action: () => { this.requestSort = 'time'; } },
-            { value: this.sortTitle('traffic'), action: () => { this.requestSort = 'traffic'; } },
-            { value: this.sortTitle('count'), action: () => { this.requestSort = 'count'; } }
+            { value: this.sortTitle('time'), action: () => this.loadRequestPage(0, 'time') },
+            { value: this.sortTitle('traffic'), action: () => this.loadRequestPage(0, 'traffic') },
+            { value: this.sortTitle('count'), action: () => this.loadRequestPage(0, 'count') }
           ])
+        Button() {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(16).fontColor([this.selectedChipTextTone()])
+        }
+        .type(ButtonType.Circle).width(36).height(36).backgroundColor(this.coolChipSurfaceTone())
+        .accessibilityText(this.tri('Refresh history', '刷新历史请求', '重新整理歷史請求'))
+        .onClick(() => this.refreshRequestHistory())
         Blank()
         this.SectionActionButton(this.t('export'), this.selectedChipTextTone(), this.coolChipSurfaceTone(), () => {
           this.exportNetworkActivity();
@@ -11086,7 +11218,8 @@ struct Index {
         })
       }
       .width('100%')
-      if (this.recentNetworkRequests.length > 0) {
+      .enabled(!this.requestLoading && !this.requestExporting)
+      if (this.requestHistory.total > 0) {
         Text(this.requestSort === 'count' ?
           this.tri('Grouped by method, URL and result. Time shows the latest request.',
             '按方法、网址和放行或屏蔽结果合并，显示最近一次请求时间。',
@@ -11095,6 +11228,13 @@ struct Index {
             '流量统计请求和响应正文，— 表示无法计量。', '流量統計請求與回應本文，— 表示無法計量。'))
           .fontSize(12).fontColor(this.mutedTextColor()).width('100%')
       }
+      if (this.requestHistoryChanged && !this.requestLoading && !this.requestHistoryFailed) {
+        Text(this.tri('History changed. Refresh to see the latest requests.',
+          '记录有更新，点击刷新查看最新请求。', '記錄有更新，點擊重新整理查看最新請求。'))
+          .width('100%').fontSize(12).fontColor(this.accentBlueTone())
+          .enabled(!this.requestExporting)
+          .onClick(() => this.refreshRequestHistory())
+      }
       if (this.networkActivityFeedback.length > 0) {
         Text(this.networkActivityFeedback)
           .fontSize(12)
@@ -11102,7 +11242,7 @@ struct Index {
           .fontWeight(FontWeight.Medium)
           .width('100%')
       }
-      if (this.recentNetworkRequests.length === 0) {
+      if (!this.requestLoading && this.requestHistory.total === 0 && !this.requestHistoryFailed) {
         Text(this.tri('No HTTP(S) requests yet. Use a selected app with Full VPN running.',
           '暂无 HTTP(S) 请求。开启全量 VPN 后，在「仅代理」中使用所选应用。',
           '暫無 HTTP(S) 請求。開啟全量 VPN 後，在「僅代理」中使用所選應用程式。'))
@@ -11110,8 +11250,8 @@ struct Index {
           .fontSize(14)
           .fontColor(this.secondaryTextColor())
       }
-      List({ space: 10 }) {
-        ForEach(sortRequests(this.recentNetworkRequests, this.requestSort), (item: NetworkRequestActivity) => {
+      List({ space: 10, scroller: this.requestScroller }) {
+        ForEach(this.requestHistory.rows, (item: NetworkRequestActivity) => {
           ListItem() {
             Column() {
               this.NetworkActivityEntry(item)
@@ -11122,11 +11262,12 @@ struct Index {
             .backgroundColor(this.sheetSecondarySurfaceTone())
             .border({ width: 1, color: this.sheetBorderTone() })
           }
-        }, (item: NetworkRequestActivity) => `${this.requestSort}:${item.key}:${item.count}:${item.bytes}`)
+        }, (item: NetworkRequestActivity) => `${this.requestRevision}:${item.key}`)
       }
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
+      this.RequestPager(true)
     }
     .width('100%')
     .height('100%')
@@ -11144,7 +11285,7 @@ struct Index {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.primaryTextColor())
           Text(this.recentNetworkRequests.length === 0 ?
-            this.tri('No HTTP(S) requests yet', '暂无 HTTP(S) 请求', '暫無 HTTP(S) 請求') :
+            this.tri('View request history', '查看历史请求', '查看歷史請求') :
             this.networkActivityCountLabel())
             .fontSize(12)
             .fontColor(this.mutedTextColor())
@@ -11156,7 +11297,7 @@ struct Index {
           .fontColor([this.secondaryTextColor()])
       }
       .width('100%')
-      .onClick(() => { this.showNetworkActivity = true; })
+      .onClick(() => this.openRequestHistory())
       Row({ space: 8 }) {
         this.RequestActivityBadge(false, 'network')
         this.RequestActivityBadge(true, 'network')
@@ -11167,7 +11308,7 @@ struct Index {
           .backgroundColor(this.coolChipSurfaceTone()).borderRadius(10)
       }
       .width('100%')
-      .onClick(() => { this.showNetworkActivity = true; })
+      .onClick(() => this.openRequestHistory())
       Row({ space: 8 }) {
         if (this.recentNetworkRequests.length > 0) {
           Text(this.recentNetworkRequests[0].method)
@@ -11189,7 +11330,7 @@ struct Index {
           .onClick(() => this.showHTTPSProxyLocation())
       }
       .width('100%')
-      .onClick(() => { this.showNetworkActivity = true; })
+      .onClick(() => this.openRequestHistory())
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -11200,8 +11341,7 @@ struct Index {
     .bindSheet(this.showNetworkActivity, this.NetworkActivitySheet(), {
       height: '92%', backgroundColor: this.sheetSurfaceTone(), showClose: false,
       onDisappear: () => {
-        this.showNetworkActivity = false;
-        this.networkActivityFeedback = '';
+        this.closeRequestHistory();
       }
     })
   }
