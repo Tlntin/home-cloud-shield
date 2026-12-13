@@ -78,7 +78,7 @@ Auto-Installer is a free, cross-platform HarmonyOS app deployment and debugging 
 
 ## Changelog
 
-Version **v0.2.0** lets you import an app list and choose which apps use the VPN and browse HTTP(S) request history by page. It also reduces background polling and avoids unnecessary DNS engine restarts when switching networks.
+**v0.2.0 introduces an experimental HTTPS proxy.** Block or allow a specific path from Recent HTTP(S) requests on Home while keeping other paths on the same domain available. The lightweight engine adds online subscriptions, regular expressions, and DNS rewrites in rule files. VPN connections are more stable during network switches and tunnel restarts. See the [setup instructions and full changelog](./docs/CHANGELOG-0.2.0.md).
 
 Version **v0.1.4** (2026-11-28) improves custom rule editing and the landscape tablet layout.
 
