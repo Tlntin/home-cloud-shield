@@ -51,6 +51,23 @@
 
 ## 获取与安装
 
+**华为应用市场 · [加入 v0.2.1 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb&invitationCode=56zMSsvLM0t)**（中国大陆）
+
+邀请码有效期为 **30 天**。如果已过期，请[提交 Issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=v0.2.1%20%E9%82%80%E8%AF%B7%E7%A0%81%E5%B7%B2%E8%BF%87%E6%9C%9F) 提醒我们更新邀请码。
+
+<details>
+<summary>查看 v0.2.1 邀请码和链接拼接方式</summary>
+
+上方链接已包含邀请码 `56zMSsvLM0t`。如果页面提示输入邀请码，请复制此码。
+
+手动拼接时，在[该版本的测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb)末尾加上 `&invitationCode=56zMSsvLM0t`。其他版本请使用对应的测试地址和邀请码。
+
+```text
+https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCode=邀请码
+```
+
+</details>
+
 直接从 **Releases** 获取安装包：<https://github.com/Tlntin/home-cloud-shield/releases>
 
 也可以从第三方应用站获取：<https://sydxky.cn/detail.php?id=575>

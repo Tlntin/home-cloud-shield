@@ -51,6 +51,23 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 
 ## Get and Install
 
+**Huawei AppGallery · [Join the v0.2.1 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb&invitationCode=56zMSsvLM0t)** (Chinese mainland)
+
+The invitation code is valid for **30 days**. If it expires, please [open an issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=Expired%20invitation%20code%20for%20v0.2.1) to request a new code.
+
+<details>
+<summary>Show the v0.2.1 invitation code and how to build the link</summary>
+
+The link above includes the invitation code `56zMSsvLM0t`. If prompted, enter this code.
+
+To build the link manually, append `&invitationCode=56zMSsvLM0t` to the [v0.2.1 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb). For another version, use its own test URL and invitation code.
+
+```text
+https://appgallery.huawei.com/link/invite-test-wap?taskId=TASK_ID&invitationCode=INVITATION_CODE
+```
+
+</details>
+
 Grab a package from **Releases**: <https://github.com/Tlntin/home-cloud-shield/releases>
 
 It is also available from a third-party app site: <https://sydxky.cn/detail.php?id=575>
