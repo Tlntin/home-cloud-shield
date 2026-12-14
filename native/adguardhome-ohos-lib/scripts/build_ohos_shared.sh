@@ -81,8 +81,9 @@ trap cleanup_injected EXIT
 
 # Apply the app's rule order and short DNS log batches without editing the
 # pinned submodule. A context mismatch must fail the build.
-for file in filtering/filtering querylog/qlog querylog/querylogfile; do
+for file in filtering/filtering querylog/qlog querylog/querylogfile stats/stats dnsforward/dnsforward dnsforward/stats; do
   name="${file##*/}"
+  if [[ "$file" == dnsforward/stats ]]; then name=dnsforward_stats; fi
   tr -d '\r' < "$AGH_DIR/internal/$file.go" > "$overlay/$name.orig"
   tr -d '\r' < "$EMBED_DIR/$name.patch" | patch -s -F0 -o "$overlay/$name.go" "$overlay/$name.orig"
 done
@@ -94,6 +95,9 @@ cat > "$overlay/overlay.json" <<EOF
   "internal/filtering/lite_filter.go":"$EMBED_DIR/lite_filter.go",
   "internal/dnsforward/lite_reply.go":"$EMBED_DIR/lite_reply.go",
   "internal/filtering/filtering.go":"$overlay/filtering.go",
+  "internal/stats/stats.go":"$overlay/stats.go",
+  "internal/dnsforward/dnsforward.go":"$overlay/dnsforward.go",
+  "internal/dnsforward/stats.go":"$overlay/dnsforward_stats.go",
   "internal/querylog/querylogfile.go":"$overlay/querylogfile.go",
   "internal/querylog/qlog.go":"$overlay/qlog.go"
 }}

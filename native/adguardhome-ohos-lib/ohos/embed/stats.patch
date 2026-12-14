@@ -1,0 +1,70 @@
+--- a/stats/stats.go
++++ b/stats/stats.go
+@@ -105,4 +105,10 @@
+ // flushing interval is one hour.
+ type StatsCtx struct {
++	// Embedded servers restart in the same process. Join the old worker
++	// before detaching its database, including during an hourly rollover.
++	stopFlush chan struct{}
++	stopOnce  sync.Once
++	flushWG   sync.WaitGroup
++
+ 	// logger is used for logging the operation of the statistics management.
+ 	// It must not be nil.
+@@ -163,4 +169,5 @@
+ 
+ 	s = &StatsCtx{
++		stopFlush:      make(chan struct{}),
+ 		logger:         conf.Logger,
+ 		currMu:         &sync.RWMutex{},
+@@ -237,4 +244,5 @@
+ 	s.initWeb()
+ 
++	s.flushWG.Add(1)
+ 	go s.periodicFlush()
+ }
+@@ -242,4 +250,7 @@
+ // Close implements the [io.Closer] interface for *StatsCtx.
+ func (s *StatsCtx) Close() (err error) {
++	s.stopOnce.Do(func() { close(s.stopFlush) })
++	s.flushWG.Wait()
++
+ 	db := s.db.Swap(nil)
+ 	if db == nil {
+@@ -429,4 +440,11 @@
+ 	limit := uint32(s.limit.Hours())
+ 	if limit == 0 || ptr.id == id {
++		if !s.enabled {
++			// The mobile app keeps its own stats. Still rotate on the hour
++			// in case the web dashboard enables collection at runtime.
++			now := time.Now()
++			return true, now.Truncate(time.Hour).Add(time.Hour).Sub(now)
++		}
++
+ 		return true, time.Second
+ 	}
+@@ -488,6 +506,22 @@
+ //   - removing the stale unit from the database.
+ func (s *StatsCtx) periodicFlush() {
+-	for cont, sleepFor := true, time.Duration(0); cont; time.Sleep(sleepFor) {
+-		cont, sleepFor = s.flush()
++	defer s.flushWG.Done()
++
++	timer := time.NewTimer(0)
++	defer timer.Stop()
++	for {
++		select {
++		case <-s.stopFlush:
++			return
++		case <-timer.C:
++		}
++
++		cont, delay := s.flush()
++		if !cont {
++			break
++		}
++
++		// Never immediately retry a failed database transaction.
++		timer.Reset(max(delay, time.Second))
+ 	}
+ 

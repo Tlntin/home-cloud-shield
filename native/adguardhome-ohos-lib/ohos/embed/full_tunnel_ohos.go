@@ -27,7 +27,11 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
 )
 
-const tunnelMaxRules = 256
+const (
+	tunnelMaxRules   = 256
+	tunnelMaxClients = 512
+	tunnelDNSIdle    = 15 * time.Second
+)
 
 var tunnel *appTunnel
 
@@ -162,6 +166,17 @@ func ShieldTunnelSetHTTPSURLRules(path *C.char) *C.char {
 	return nil
 }
 
+func listenTunnel() (*net.TCPListener, error) {
+	// The only peer is the in-process TUN engine. Kernel teardown already
+	// signals its exit, so periodic TCP probes on every local flow are redundant.
+	lc := net.ListenConfig{KeepAlive: -1}
+	l, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	return l.(*net.TCPListener), nil
+}
+
 func startTunnel(rules, logPath *C.char, dnsPort, blockIPv6 C.int, https *httpsPolicy) *C.char {
 	if tunnel != nil {
 		return C.CString("tunnel relay already running")
@@ -174,7 +189,7 @@ func startTunnel(rules, logPath *C.char, dnsPort, blockIPv6 C.int, https *httpsP
 	if _, err = rand.Read(secret[:]); err != nil {
 		return C.CString("could not generate tunnel credentials")
 	}
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	listener, err := listenTunnel()
 	if err != nil {
 		return C.CString(err.Error())
 	}
@@ -296,12 +311,17 @@ func (t *appTunnel) dial(ctx context.Context, network string, dst netip.AddrPort
 
 func (t *appTunnel) serve() {
 	defer close(t.done)
-	slots := make(chan struct{}, 512)
+	slots := make(chan struct{}, tunnelMaxClients)
+	var lastOverload time.Time
 	for {
 		client, err := t.listener.AcceptTCP()
 		if err != nil {
 			if t.ctx.Err() != nil {
 				return
+			}
+			if time.Since(lastOverload) >= time.Minute {
+				lastOverload = time.Now()
+				t.record("tcp", "failed", t.listener.Addr().(*net.TCPAddr).AddrPort(), "relay_accept")
 			}
 			// A temporary descriptor shortage must not kill the listener.
 			select {
@@ -315,6 +335,10 @@ func (t *appTunnel) serve() {
 		case slots <- struct{}{}:
 		default:
 			client.Close()
+			if time.Since(lastOverload) >= time.Minute {
+				lastOverload = time.Now()
+				t.record("tcp", "failed", t.listener.Addr().(*net.TCPAddr).AddrPort(), "relay_capacity")
+			}
 			continue
 		}
 		t.clients.Add(1)
@@ -383,7 +407,7 @@ func (t *appTunnel) handle(client *net.TCPConn) {
 			t.handleTCP(client, dst)
 		}
 	case 3:
-		t.handleUDP(client, tunnelEndpoint(address[:addrLen]).Port())
+		t.handleUDP(client, tunnelEndpoint(address[:addrLen]).Port(), tunnelDNSIdle)
 	default:
 		tunnelReply(client, 7, 0)
 	}
@@ -456,11 +480,11 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 			}
 			fromClient = reader
 		}
-		if _, err := io.Copy(remote, fromClient); err != nil {
-			remote.Close()
-		} else {
-			remote.CloseWrite()
-		}
+		io.Copy(remote, fromClient)
+		// HEV terminates its SOCKS session on FIN and never half-closes
+		// the local socket. No reader remains for a late response. Wake the
+		// reverse copy even when the upstream never sends its own FIN.
+		remote.Close()
 	}()
 	if _, err := io.Copy(client, fromRemote); err != nil {
 		client.Close()
@@ -515,7 +539,7 @@ func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, block
 	t.recordAt(start, "HTTP", action, dst, message+activityFields(size, rule))
 }
 
-func (t *appTunnel) handleUDP(client *net.TCPConn, sourcePort uint16) {
+func (t *appTunnel) handleUDP(client *net.TCPConn, sourcePort uint16, dnsIdle time.Duration) {
 	peer := client.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
 	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -530,7 +554,9 @@ func (t *appTunnel) handleUDP(client *net.TCPConn, sourcePort uint16) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t.relayDatagrams(ctx, relay, peer, sourcePort)
+		// Expiring an association must release the control connection too.
+		defer client.CloseRead()
+		t.relayDatagrams(ctx, relay, peer, sourcePort, dnsIdle)
 	}()
 	io.Copy(io.Discard, client)
 	cancel()
@@ -538,7 +564,7 @@ func (t *appTunnel) handleUDP(client *net.TCPConn, sourcePort uint16) {
 	<-done
 }
 
-func (t *appTunnel) relayDatagrams(ctx context.Context, relay *net.UDPConn, peer netip.Addr, sourcePort uint16) {
+func (t *appTunnel) relayDatagrams(ctx context.Context, relay *net.UDPConn, peer netip.Addr, sourcePort uint16, dnsIdle time.Duration) {
 	ctx, cancel := context.WithCancel(ctx)
 	var mu sync.Mutex
 	var workers sync.WaitGroup
@@ -549,6 +575,10 @@ func (t *appTunnel) relayDatagrams(ctx context.Context, relay *net.UDPConn, peer
 	defer workers.Wait()
 	defer cancel()
 	buf := make([]byte, 65535)
+	// Each short-lived DNS source port otherwise occupies a SOCKS slot for
+	// the full ten-minute tunnel timeout. Keep mixed/QUIC associations intact.
+	dnsOnly := true
+	relay.SetReadDeadline(time.Now().Add(dnsIdle))
 	for {
 		n, src, err := relay.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -619,6 +649,16 @@ func (t *appTunnel) relayDatagrams(ctx context.Context, relay *net.UDPConn, peer
 			if _, err := conn.Write(buf[4+length : n]); err != nil {
 				// Wake the reader so its deferred cleanup retires this socket.
 				conn.Close()
+				continue
+			}
+			// Rejected or unreachable peers must not keep a slot alive.
+			if dnsOnly {
+				if dst.Port() == 53 {
+					relay.SetReadDeadline(time.Now().Add(dnsIdle))
+				} else {
+					dnsOnly = false
+					relay.SetReadDeadline(time.Time{})
+				}
 			}
 		}
 	}

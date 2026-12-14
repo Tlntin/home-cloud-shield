@@ -1,0 +1,35 @@
+--- a/dnsforward/stats.go
++++ b/dnsforward/stats.go
+@@ -42,6 +42,6 @@
+ 	// uninitialized while in use.  This can happen after proxy server has been
+ 	// stopped, but its workers haven't yet exited.
+-	s.serverLock.RLock()
+-	defer s.serverLock.RUnlock()
++	s.logStatsLock.RLock()
++	defer s.logStatsLock.RUnlock()
+ 
+ 	if s.shouldLog(host, qt, cl, ids) {
+@@ -73,8 +73,13 @@
+ 
+ // shouldLog returns true if the query with the given data should be logged in
+-// the query log.  s.serverLock is expected to be locked.
++// the query log.  s.logStatsLock is expected to be locked.
+ func (s *Server) shouldLog(host string, qt, cl uint16, ids []string) (ok bool) {
+-	if qt == dns.TypeANY && s.conf.RefuseAny {
+-		return false
++	if qt == dns.TypeANY {
++		s.serverLock.RLock()
++		refuse := s.conf.RefuseAny
++		s.serverLock.RUnlock()
++		if refuse {
++			return false
++		}
+ 	}
+ 
+@@ -85,5 +90,5 @@
+ 
+ // shouldCountStat returns true if the query with the given data should be
+-// counted in the statistics.  s.serverLock is expected to be locked.
++// counted in the statistics.  s.logStatsLock is expected to be locked.
+ func (s *Server) shouldCountStat(host string, qt, cl uint16, ids []string) (ok bool) {
+ 	// TODO(s.chzhen):  Use dnsforward.dnsContext when it will start containing

@@ -27,6 +27,8 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -34,16 +36,25 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/aghos"
 	"github.com/AdguardTeam/AdGuardHome/internal/dnsforward"
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
+	"github.com/AdguardTeam/AdGuardHome/internal/stats"
 	"github.com/AdguardTeam/AdGuardHome/internal/version"
 	"github.com/AdguardTeam/golibs/errors"
 	"github.com/AdguardTeam/golibs/log"
 	"github.com/AdguardTeam/golibs/logutil/slogutil"
+	"github.com/AdguardTeam/golibs/netutil/httputil"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 )
 
 // embedMu guards embedStarted and serializes StartEmbedded/StopEmbedded.
 var (
 	embedMu      sync.Mutex
 	embedStarted bool
+	embedHTTP    sync.WaitGroup
+	// Reuse the rotating writer across network reconnects. Each new
+	// lumberjack.Logger starts a permanent maintenance goroutine on write.
+	embedLogSettings *logSettings
+	embedLogDir      string
 )
 
 // StartEmbedded configures and starts AdGuard Home using the configuration file
@@ -54,9 +65,7 @@ var (
 // (no config) is reported as an error.
 //
 // It is the responsibility of the caller (the generated AdGuardHome.yaml) to
-// bind the DNS and HTTP servers to free, unprivileged loopback ports, since the
-// host app cannot bind privileged ports and the web server aborts the process
-// if its address is unavailable.
+// bind the DNS and HTTP servers to unprivileged loopback ports.
 //
 // startWeb controls whether the web admin (dashboard) HTTP server actually
 // serves.  The webAPI object is always constructed (tlsManager and the control
@@ -104,9 +113,12 @@ func StartEmbedded(confPath, workDir, logPath string, clientBuildFS fs.FS, start
 
 	ls := getLogSettings(opts)
 
-	err = configureLogger(ls)
-	if err != nil {
-		return fmt.Errorf("configuring logger: %w", err)
+	if embedLogSettings == nil || *embedLogSettings != *ls || embedLogDir != globalContext.workDir {
+		err = configureLogger(ls)
+		if err != nil {
+			return fmt.Errorf("configuring logger: %w", err)
+		}
+		embedLogSettings, embedLogDir = ls, globalContext.workDir
 	}
 
 	slogLogger := newSlogLogger(ls)
@@ -118,6 +130,11 @@ func StartEmbedded(confPath, workDir, logPath string, clientBuildFS fs.FS, start
 	// Inline of setupContext (home.go) with error returns instead of os.Exit.
 	globalContext.firstRun = detectFirstRun()
 	globalContext.mux = http.NewServeMux()
+	defer func() {
+		if err != nil {
+			cleanupEmbedded(ctx)
+		}
+	}()
 
 	if !opts.noEtcHosts {
 		err = setupHostsContainer()
@@ -225,6 +242,12 @@ func StartEmbedded(confPath, workDir, logPath string, clientBuildFS fs.FS, start
 
 	err = initDNS(slogLogger, tlsMgr, statsDir, querylogDir)
 	if err != nil {
+		// An early query-log/filter initialization failure can leave the
+		// stats database locked before a DNS server even exists. stats.New
+		// can also return a typed nil. Close is idempotent.
+		if s, ok := globalContext.stats.(*stats.StatsCtx); ok && s != nil {
+			_ = s.Close()
+		}
 		return fmt.Errorf("initializing dns: %w", err)
 	}
 
@@ -232,8 +255,6 @@ func StartEmbedded(confPath, workDir, logPath string, clientBuildFS fs.FS, start
 
 	err = startDNSServer()
 	if err != nil {
-		closeDNSServer()
-
 		return fmt.Errorf("starting dns server: %w", err)
 	}
 
@@ -244,16 +265,45 @@ func StartEmbedded(confPath, workDir, logPath string, clientBuildFS fs.FS, start
 		}
 	}
 
-	// web.start blocks until the web server is shut down, so run it in the
-	// background and return control to the host.  With startWeb false the
-	// dashboard is simply never served: handlers stay registered on the mux,
-	// but no listener binds and no serve goroutines run.
 	if startWeb {
-		go web.start(ctx)
+		if err = startEmbeddedWeb(ctx, web); err != nil {
+			return fmt.Errorf("starting web dashboard: %w", err)
+		}
 	}
 
 	globalContext.filters.AttachTunnel(true)
 	embedStarted = true
+
+	return nil
+}
+
+// The CLI's web.start rebinds in the background and exits on bind failure.
+// Publish the fixed dashboard listener before returning so even an immediate
+// stop can shut it down. Keep the same handlers and timeouts as web.start.
+func startEmbeddedWeb(ctx context.Context, web *webAPI) error {
+	addr := web.conf.BindAddr.String()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	logger := web.baseLogger.With(loggerKeyServer, "plain")
+	handler := h2c.NewHandler(withMiddlewares(globalContext.mux, limitRequestBody), &http2.Server{})
+	web.httpServer = &http.Server{
+		Addr:              addr,
+		Handler:           httputil.NewLogMiddleware(logger, slog.LevelDebug).Wrap(handler),
+		ReadTimeout:       web.conf.ReadTimeout,
+		ReadHeaderTimeout: web.conf.ReadHeaderTimeout,
+		WriteTimeout:      web.conf.WriteTimeout,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
+	}
+	go web.tlsServerLoop(ctx)
+	embedHTTP.Add(1)
+	go func() {
+		defer embedHTTP.Done()
+		if err := web.httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.ErrorContext(ctx, "serving web dashboard", slogutil.KeyError, err)
+		}
+	}()
 
 	return nil
 }
@@ -268,10 +318,39 @@ func StopEmbedded() {
 		return
 	}
 	globalContext.filters.DetachTunnel()
+	cleanupEmbedded(context.Background())
+}
 
-	ctx := context.Background()
+// Called with embedMu held. The standalone cleanup skips DNS and clients
+// unless the listener started. A failed bind still owns both.
+func cleanupEmbedded(ctx context.Context) {
+	if !isRunning() {
+		if globalContext.clients.storage != nil {
+			_ = globalContext.clients.close(ctx)
+		}
+		if globalContext.dnsServer != nil {
+			closeDNSServer()
+		}
+	}
+	web := globalContext.web
 	cleanup(ctx)
+	if web != nil {
+		// web.close already set inShutdown. Wake the waiting TLS loop even
+		// when TLS was never enabled. Join Serve before reusing the port.
+		web.httpsServer.cond.Broadcast()
+		embedHTTP.Wait()
+	}
 	cleanupAlways()
+
+	// config.write consults these fields before the next initDNS. Never let
+	// a closed module overwrite fresh settings on a retry.
+	globalContext.stats = nil
+	globalContext.queryLog = nil
+	globalContext.filters = nil
+	globalContext.etcHosts = nil
+	globalContext.dhcpServer = nil
+	globalContext.tls = nil
+	globalContext.clients.clientChecker = nil
 
 	// Upstream AdGuard Home assumes a single run per process, so a few modules
 	// keep run-once package/global state that cleanup() does not reset. The host
@@ -280,7 +359,7 @@ func StopEmbedded() {
 	// process, which is not killed between runs). Reset the known run-once guards
 	// so a subsequent StartEmbedded re-initializes cleanly instead of failing.
 	//
-	// cleanup() -> stopDNSServer() already closed the clients container; clearing
+	// The clients container is already closed; clearing
 	// storage only drops the "clients container already initialized" guard in
 	// clientsContainer.Init.
 	globalContext.clients.storage = nil

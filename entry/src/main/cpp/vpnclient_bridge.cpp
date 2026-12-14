@@ -3075,6 +3075,13 @@ napi_value JsAppTunnelAvailable(napi_env env, napi_callback_info)
     return value;
 }
 
+napi_value JsAppTunnelCpuMillis(napi_env env, napi_callback_info)
+{
+    napi_value value;
+    napi_create_int64(env, FullTunnelCpuMillis(), &value);
+    return value;
+}
+
 napi_value JsAppTunnelRunning(napi_env env, napi_callback_info)
 {
     napi_value value;
@@ -3183,6 +3190,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"reloadHTTPSURLRules", nullptr, JsReloadHTTPSURLRules, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelAvailable", nullptr, JsAppTunnelAvailable, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelRunning", nullptr, JsAppTunnelRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"appTunnelCpuMillis", nullptr, JsAppTunnelCpuMillis, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachAppTunnel", nullptr, JsDetachAppTunnel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopDnsFilter", nullptr, JsStopDnsFilter, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reloadDnsRules", nullptr, JsReloadDnsRules, nullptr, nullptr, nullptr, napi_default, nullptr},

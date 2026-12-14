@@ -443,7 +443,7 @@ func (t *appTunnel) relayHTTPS(client, remote net.Conn, dst netip.AddrPort) (io.
 	}
 	defer func() { <-t.https.slots }()
 	if err != nil {
-		t.record("HTTPS", "failed", dst, "tls_handshake")
+		t.record("HTTPS", "failed", dst, "tls_handshake "+host)
 		return client, true
 	}
 	t.serveHTTPS(secure, remote, dst, host, paths)
@@ -465,7 +465,8 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 
 type downloadWriter struct {
 	http.ResponseWriter
-	bytes int64
+	bytes   int64
+	failure string
 }
 
 func (w *downloadWriter) Write(p []byte) (int, error) {
@@ -496,7 +497,22 @@ func (t *appTunnel) serveHTTPS(client *tls.Conn, origin net.Conn, dst netip.Addr
 			req.Out.URL.Scheme = "https"
 			req.Out.URL.Host = host
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if down, ok := w.(*downloadWriter); ok {
+				// Never log the raw error: it may include the URL or credentials.
+				var timeout net.Error
+				var certificate *tls.CertificateVerificationError
+				switch {
+				case errors.Is(err, context.Canceled):
+					down.failure = "canceled"
+				case errors.As(err, &timeout) && timeout.Timeout():
+					down.failure = "upstream_timeout"
+				case errors.As(err, &certificate):
+					down.failure = "upstream_certificate"
+				default:
+					down.failure = "upstream_error"
+				}
+			}
 			http.Error(w, "Upstream HTTPS unavailable", http.StatusBadGateway)
 		},
 	}
@@ -533,11 +549,21 @@ func (t *appTunnel) serveHTTPS(client *tls.Conn, origin net.Conn, dst netip.Addr
 			req.Body = up
 		}
 		down := &downloadWriter{ResponseWriter: w}
+		completed := false
 		defer func() {
+			// ReverseProxy aborts a partially written response with ErrAbortHandler.
+			if !completed && down.failure == "" {
+				down.failure = "stream_aborted"
+			}
+			if down.failure != "" {
+				t.recordAt(start, "HTTPS", "failed", dst, down.failure+" "+req.Method+" "+host+path)
+				return
+			}
 			t.recordAt(start, "HTTPS", "allowed", dst,
 				req.Method+" "+host+path+activityFields(up.bytes.Load()+down.bytes, rule))
 		}()
 		proxy.ServeHTTP(down, req)
+		completed = true
 	})
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 64 * 1024, BaseContext: func(net.Listener) context.Context { return t.ctx }}

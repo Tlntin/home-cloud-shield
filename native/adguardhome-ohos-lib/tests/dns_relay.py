@@ -4,6 +4,7 @@ Use the same build_ohos_shared.sh overlays with GOOS=linux GOARCH=amd64 in
 a test checkout. Do not pass --app-root. All test DNS traffic stays local.
 """
 import ctypes as ct
+import http.client
 import json
 import socket
 import struct
@@ -92,10 +93,37 @@ filtering:
 user_rules: {json.dumps(rules if not cycle else ['||other.test^','! hcs:custom','||x.test^'])}
 """
         )
-        err = lib.AdGuardHomeStart(
-            bytes(p / "agh.yaml"), bytes(p), bytes(p / "agh.log"), 0
-        )
+        def start(web=False):
+            return lib.AdGuardHomeStart(
+                bytes(p / "agh.yaml"), bytes(p), bytes(p / "agh.log"), int(web)
+            )
+
+        # A network rebuild can race another listener. Release its port and
+        # retry in the same process and work directory, with no extra Stop.
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 38564))
+            busy.listen()
+            for _ in range(2):
+                err = start()
+                assert err and b"address already in use" in err, err
+        if cycle:
+            with socket.socket() as busy:
+                busy.bind(("127.0.0.1", 38944))
+                busy.listen()
+                err = start(True)
+                assert err and b"starting web dashboard" in err, err
+            # Stop before the HTTP goroutine necessarily runs, then rebind.
+            for _ in range(3):
+                assert not start(True)
+                assert not lib.AdGuardHomeStop()
+        err = start(bool(cycle))
         assert not err, err
+        if cycle:
+            web = http.client.HTTPConnection("127.0.0.1", 38944, timeout=2)
+            web.request("GET", "/control/status")
+            response = web.getresponse()
+            assert response.status == 200 and json.loads(response.read())["running"]
+            web.close()
         time.sleep(0.12)
         log = p / "data/querylog.json"
         if cycle == 0:
@@ -153,9 +181,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert b == b"test"
     echo.sendto(b, peer)
     assert u.recv(100) == msg(53)
-    assert len((Path(tmp) / "log").read_text().splitlines()) == 32
     u.close()
     c.close()
     echo.close()
     lib.ShieldTunnelStop()
+    # Stop flushes the tail of the 100 ms log batch before returning.
+    assert len((Path(tmp) / "log").read_text().splitlines()) == 32
     print("PASS: DNS relay still receives replies after 32 rejected UDP peers")

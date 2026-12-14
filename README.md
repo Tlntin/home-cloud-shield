@@ -9,12 +9,12 @@
 ![OpenHarmony](https://img.shields.io/badge/OpenHarmony-App-blue)
 ![ArkTS](https://img.shields.io/badge/ArkTS-C%2B%2B%20Bridge-6f42c1)
 ![AdGuardHome](https://img.shields.io/badge/AdGuardHome-v0.107.64-2ea44f)
-![Version](https://img.shields.io/badge/Version-v0.2.2-orange)
+![Version](https://img.shields.io/badge/Version-v0.2.3-orange)
 ![License](https://img.shields.io/badge/License-GPL--3.0--only-red)
 
 `栖云盾` 是一个面向 **HarmonyOS 6.0+** 的本地 DNS 过滤应用：通过**本地 VPN** 或**纯 DNS 代理**接管 DNS 流量，按 **AdGuard 风格规则**拦截广告与跟踪域名，内置**轻量级 / 完整（AdGuardHome）双过滤引擎**。
 
-项目地址：<https://github.com/Tlntin/home-cloud-shield> ｜ 当前版本：**v0.2.2**（[更新日志](#更新日志)）
+项目地址：<https://github.com/Tlntin/home-cloud-shield> ｜ 当前版本：**v0.2.3**（[更新日志](#更新日志)）
 
 ## 目录
 
@@ -102,6 +102,8 @@ https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCod
 
 ## 更新日志
 
+**v0.2.3 修复了全量 VPN 长时间运行后新请求可能无法连接的问题。** 减少后台 CPU 占用，改善切换网络后的 DNS 和 IPv6 连接恢复。[完整更新日志](./docs/CHANGELOG-0.2.3.md)
+
 **v0.2.2 修复了全量 VPN 下部分广告请求漏拦的问题。** 即使应用使用缓存的 IP 地址，栖云盾也会用 DNS 规则复查 HTTP 请求和 TLS 握手中可见的域名。无需安装证书。[完整更新日志](./docs/CHANGELOG-0.2.2.md)
 
 **v0.2.1 修复了「最近 HTTP(S) 请求」只统计最近 60 条的问题。** 首页统计上次清理后仍在保留期内的全部请求。点「已拦截」可直接查看拦截记录，还能搜索网址、查看新请求命中的规则。[完整更新日志](./docs/CHANGELOG-0.2.1.md)
@@ -113,7 +115,7 @@ https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCod
 - 导入规则支持逐条可视化编辑、文本编辑和实时预览，注释会单独标记。
 - 平板横屏使用系统居中弹窗，左侧编辑、右侧预览，保存和更新操作位于右上角。
 
-完整变更（中英双语）：[v0.2.2](./docs/CHANGELOG-0.2.2.md) ? [v0.2.1](./docs/CHANGELOG-0.2.1.md) ｜ [v0.2.0](./docs/CHANGELOG-0.2.0.md) ｜ [v0.1.4](./docs/CHANGELOG-0.1.4.md) ｜ [v0.1.3](./docs/CHANGELOG-0.1.3.md) ｜ [v0.1.2](./docs/CHANGELOG-0.1.2.md) ｜ [v0.1.1](./docs/CHANGELOG-0.1.1.md) ｜ [v0.1.0](./docs/CHANGELOG-0.1.0.md) ｜ [v0.0.9](./docs/CHANGELOG-0.0.9.md) ｜ [v0.0.8](./docs/CHANGELOG-0.0.8.md) ｜ [v0.0.7](./docs/CHANGELOG-0.0.7.md) ｜ [v0.0.6](./docs/CHANGELOG-0.0.6.md) ｜ [v0.0.5](./docs/CHANGELOG-0.0.5.md) ｜ [v0.0.4](./docs/CHANGELOG-0.0.4.md) ｜ [v0.0.3 及更早](./docs/CHANGELOG-0.0.3.md)
+完整变更（中英双语）：[v0.2.3](./docs/CHANGELOG-0.2.3.md) ｜ [v0.2.2](./docs/CHANGELOG-0.2.2.md) ｜ [v0.2.1](./docs/CHANGELOG-0.2.1.md) ｜ [v0.2.0](./docs/CHANGELOG-0.2.0.md) ｜ [v0.1.4](./docs/CHANGELOG-0.1.4.md) ｜ [v0.1.3](./docs/CHANGELOG-0.1.3.md) ｜ [v0.1.2](./docs/CHANGELOG-0.1.2.md) ｜ [v0.1.1](./docs/CHANGELOG-0.1.1.md) ｜ [v0.1.0](./docs/CHANGELOG-0.1.0.md) ｜ [v0.0.9](./docs/CHANGELOG-0.0.9.md) ｜ [v0.0.8](./docs/CHANGELOG-0.0.8.md) ｜ [v0.0.7](./docs/CHANGELOG-0.0.7.md) ｜ [v0.0.6](./docs/CHANGELOG-0.0.6.md) ｜ [v0.0.5](./docs/CHANGELOG-0.0.5.md) ｜ [v0.0.4](./docs/CHANGELOG-0.0.4.md) ｜ [v0.0.3 及更早](./docs/CHANGELOG-0.0.3.md)
 
 ## 引擎与网络模式
 

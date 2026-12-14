@@ -3,7 +3,9 @@
 #include <condition_variable>
 #include <dlfcn.h>
 #include <mutex>
+#include <pthread.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 
 #include "libadguardhome_ohos.h"
@@ -53,6 +55,13 @@ std::thread worker;
 bool ready = false;
 bool exited = false;
 int exitCode = 0;
+int64_t finishedCpuMs = 0;
+
+int64_t ClockMillis(clockid_t clock)
+{
+    timespec ts {};
+    return clock_gettime(clock, &ts) == 0 ? ts.tv_sec * 1000LL + ts.tv_nsec / 1000000 : -1;
+}
 
 void OnReady()
 {
@@ -82,6 +91,22 @@ bool FullTunnelRunning()
 {
     std::lock_guard<std::mutex> lock(stateMutex);
     return ready && !exited;
+}
+
+// Cumulative across TUN replacements. Only sampled alongside process CPU.
+int64_t FullTunnelCpuMillis()
+{
+    std::lock_guard<std::mutex> control(controlMutex);
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (!worker.joinable() || exited) {
+        return finishedCpuMs;
+    }
+    clockid_t clock;
+    if (pthread_getcpuclockid(worker.native_handle(), &clock) != 0) {
+        return -1;
+    }
+    const auto current = ClockMillis(clock);
+    return current < 0 ? -1 : finishedCpuMs + current;
 }
 
 std::string ValidateFullTunnelRules(const std::string &rules)
@@ -148,6 +173,10 @@ std::string StartFullTunnel(int fd, const std::string &ipv4, const std::string &
                 static_cast<unsigned int>(config.size()), ownedFd);
             close(ownedFd);
             std::lock_guard<std::mutex> guard(stateMutex);
+            const auto elapsed = ClockMillis(CLOCK_THREAD_CPUTIME_ID);
+            if (elapsed >= 0) {
+                finishedCpuMs += elapsed;
+            }
             exitCode = result;
             exited = true;
             stateChanged.notify_all();

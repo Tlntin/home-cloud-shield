@@ -254,7 +254,9 @@ func TestHTTPSPaths(t *testing.T) {
 				(tc.status == 200 && string(body) != tc.path) {
 				t.Fatalf("response %d %s %q, error %v", resp.StatusCode, resp.Proto, body, err)
 			}
-			if tc.log != "" && tc.status == 200 {
+			if tc.status == 502 {
+				tc.log = "\tHTTPS\tfailed\t" + dst.String() + "\tupstream_certificate " + tc.log + "\n"
+			} else if tc.log != "" && tc.status == 200 {
 				rule := "-"
 				if tc.name == "profile_allow" {
 					rule = "@@|https://test.example/api/ads|"

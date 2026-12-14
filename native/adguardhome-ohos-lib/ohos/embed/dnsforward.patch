@@ -1,0 +1,26 @@
+--- a/dnsforward/dnsforward.go
++++ b/dnsforward/dnsforward.go
+@@ -184,4 +184,8 @@
+ 	conf ServerConfig
+ 
++	// logStatsLock protects queryLog and stats. Take it before serverLock:
++	// client lookup inside ShouldLog also takes serverLock for access checks.
++	logStatsLock sync.RWMutex
++
+ 	// serverLock protects Server.
+ 	serverLock sync.RWMutex
+@@ -288,6 +292,14 @@
+ // respond.
+ func (s *Server) Close() {
++	s.logStatsLock.Lock()
++	defer s.logStatsLock.Unlock()
++
+ 	s.serverLock.Lock()
+ 	defer s.serverLock.Unlock()
++
++	if s.addrProc != nil {
++		logCloserErr(s.addrProc, "dnsforward: closing address processor: %s")
++		s.addrProc = client.EmptyAddrProc{}
++	}
+ 
+ 	// TODO(s.chzhen):  Remove it.
