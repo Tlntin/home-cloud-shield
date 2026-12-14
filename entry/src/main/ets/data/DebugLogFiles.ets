@@ -12,12 +12,15 @@ export interface TunnelLogLabels {
 
 export function formatTunnelLine(line: string, labels: TunnelLogLabels): string {
   const fields = line.split('\t');
-  const sized = fields.length === 6 && (fields[1] === 'HTTP' || fields[1] === 'HTTPS') && /^\d+$/.test(fields[5]);
+  const sized = (fields.length === 6 || fields.length === 7) && (fields[1] === 'HTTP' || fields[1] === 'HTTPS') &&
+    (/^\d+$/.test(fields[5]) || (fields.length === 7 && fields[5] === '-'));
   if ((fields.length !== 4 && fields.length !== 5 && !sized) || fields[2] === 'dns') {
     return '';
   }
   const action = fields[2] === 'blocked' ? labels.blocked : fields[2] === 'failed' ? labels.failed : labels.allowed;
-  const reason = sized ? ` (${fields[4]}, ${fields[5]} B)` : fields.length === 5 ? ` (${fields[4]})` : '';
+  const size = sized && fields[5] !== '-' ? `, ${fields[5]} B` : '';
+  const rule = fields.length === 7 && fields[6] !== '-' ? `, ${fields[6]}` : '';
+  const reason = fields.length >= 5 ? ` (${fields[4]}${size}${rule})` : '';
   return `${fields[0]} [TUN] ${fields[1].toUpperCase()} ${action} ${fields[3]}${reason}`;
 }
 
@@ -58,15 +61,19 @@ function indexFile(file: fileIo.File, size: number, store: relationalStore.RdbSt
   writeRows();
 }
 
-function visitLines(file: fileIo.File, size: number, visit: (line: string) => void): void {
+export function visitLines(file: fileIo.File, size: number, visit: (line: string) => void, offset: number = 0): number {
   const decoder = util.TextDecoder.create('utf-8');
   const buffer = new ArrayBuffer(64 * 1024);
   let tail = '';
-  let offset = 0;
+  let complete = offset;
   while (offset < size) {
     const count = fileIo.readSync(file.fd, buffer, { offset: offset, length: Math.min(buffer.byteLength, size - offset) });
     if (count === 0) {
       break;
+    }
+    const last = new Uint8Array(buffer, 0, count).lastIndexOf(10);
+    if (last >= 0) {
+      complete = offset + last + 1;
     }
     offset += count;
     const lines = (tail + decoder.decodeToString(new Uint8Array(buffer, 0, count), { stream: offset < size })).split('\n');
@@ -77,6 +84,7 @@ function visitLines(file: fileIo.File, size: number, visit: (line: string) => vo
     }
   }
   // Both writers terminate each record with LF. Discard an unfinished last line.
+  return complete;
 }
 
 function openLog(path: string): fileIo.File | undefined {
@@ -94,11 +102,7 @@ export function indexHistory(path: string, store: relationalStore.RdbStore, cuto
   visitLogFiles(path, (file: fileIo.File, size: number) => indexFile(file, size, store, cutoff, labels));
 }
 
-export function visitHistoryLines(path: string, visit: (line: string) => void): void {
-  visitLogFiles(path, (file: fileIo.File, size: number) => visitLines(file, size, visit));
-}
-
-function visitLogFiles(path: string, visit: (file: fileIo.File, size: number) => void): void {
+export function visitLogFiles(path: string, visit: (file: fileIo.File, size: number) => void): void {
   // Pin the active inode and its byte count before listing archives. A concurrent
   // rename can expose it under both names, and a busy writer can keep appending.
   const active = openLog(path);

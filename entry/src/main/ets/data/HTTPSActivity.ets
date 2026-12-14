@@ -4,6 +4,7 @@ export interface NetworkRequestActivity {
   url: string;
   method: string;
   blocked: boolean;
+  rule: string; // Empty for older logs, "-" for a default decision.
   https: boolean;
   bytes: number; // -1 for older logs or opaque transfers
   count: number;
@@ -38,7 +39,7 @@ export function migrateHTTPSInspection(text: string): HTTPSInspectionMigration |
 
 export function parseNetworkRequest(line: string, cutoff: number): NetworkRequestActivity | undefined {
   const fields: string[] = line.split('\t');
-  if ((fields.length !== 5 && fields.length !== 6) || (fields[1] !== 'HTTP' && fields[1] !== 'HTTPS') ||
+  if (fields.length < 5 || fields.length > 7 || (fields[1] !== 'HTTP' && fields[1] !== 'HTTPS') ||
     (fields[2] !== 'allowed' && fields[2] !== 'blocked')) {
     return undefined;
   }
@@ -47,13 +48,13 @@ export function parseNetworkRequest(line: string, cutoff: number): NetworkReques
   if (!Number.isFinite(ts) || ts < cutoff || request === null) {
     return undefined;
   }
-  const bytes = fields.length === 6 && /^\d+$/.test(fields[5]) ? Number(fields[5]) : -1;
-  if (fields.length === 6 && (!Number.isSafeInteger(bytes) || bytes < 0)) {
+  const bytes = fields.length >= 6 && /^\d+$/.test(fields[5]) ? Number(fields[5]) : -1;
+  if (fields.length >= 6 && !(fields.length === 7 && fields[5] === '-') && (!Number.isSafeInteger(bytes) || bytes < 0)) {
     return undefined;
   }
   const https = fields[1] === 'HTTPS';
   return { key: line, ts: ts, url: `${https ? 'https' : 'http'}://${request[2]}`, method: request[1],
-    blocked: fields[2] === 'blocked', https: https, bytes: bytes, count: 1 };
+    blocked: fields[2] === 'blocked', https: https, bytes: bytes, count: 1, rule: fields[6] ?? '' };
 }
 
 export function readNetworkActivity(lines: string[], cutoff: number, limit: number): NetworkRequestActivity[] {
@@ -121,11 +122,11 @@ export function sortRequests(items: NetworkRequestActivity[], sort: RequestSort)
   // Keep allow/block decisions separate so each path action remains unambiguous.
   const groups = new Map<string, NetworkRequestActivity>();
   for (const item of items) {
-    const id = `${item.blocked} ${item.method} ${item.url}`;
+    const id = `${item.blocked} ${item.method} ${item.url} ${item.rule}`;
     const previous = groups.get(id);
     if (previous === undefined) {
       groups.set(id, { key: item.key, ts: item.ts, method: item.method, url: item.url, https: item.https,
-        blocked: item.blocked, bytes: item.bytes, count: 1 });
+        blocked: item.blocked, bytes: item.bytes, count: 1, rule: item.rule });
     } else {
       previous.count++;
       previous.bytes = previous.bytes < 0 || item.bytes < 0 ? -1 : previous.bytes + item.bytes;

@@ -85,19 +85,19 @@ func compileImages(text string) (*imagePolicy, error) {
 	return p, nil
 }
 
-func (p *imagePolicy) matches(req *http.Request) bool {
+func (p *imagePolicy) match(req *http.Request) *rules.NetworkRule {
 	if p == nil || req.Host == "" || !strings.HasPrefix(req.RequestURI, "/") {
-		return false
+		return nil
 	}
 	r := rules.NewRequest("http://"+req.Host+req.RequestURI, "", rules.TypeImage)
 	for _, engine := range p {
 		if engine != nil {
 			if rule, ok := engine.Match(r); ok {
-				return !rule.Whitelist
+				return rule
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 // Only peek at bounded HTTP/1 headers. Non-HTTP traffic and unsupported
@@ -143,7 +143,7 @@ func peekRequestHead(r *bufio.Reader) []byte {
 // Never wait for an upload before reading an early server response. Only walk
 // request bodies already buffered with their headers. Other uploads, upgrades
 // and ambiguous framing keep the raw duplex relay and an unknown byte count.
-func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, report func(*http.Request, bool, time.Time, int64)) bool {
+func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, report func(*http.Request, bool, time.Time, int64, string)) bool {
 	for {
 		client.SetReadDeadline(time.Now().Add(5 * time.Second))
 		head := peekRequestHead(in)
@@ -156,42 +156,53 @@ func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, report func(
 			return false
 		}
 		start := time.Now()
+		allowRule := ""
+		allowed := func(size int64) { report(req, false, start, size, allowRule) }
 		if req.ContentLength < 0 || req.ContentLength > int64(in.Buffered()-len(head)) || len(req.TransferEncoding) != 0 ||
 			req.Header.Get("Upgrade") != "" || req.Header.Get("Expect") != "" {
-			report(req, false, start, -1)
+			allowed(-1)
 			return false
 		}
 		dest := req.Header.Get("Sec-Fetch-Dest")
-		candidate := req.Method == http.MethodGet && req.ContentLength == 0 &&
-			(dest == "" || dest == "image") && activeImages.Load().matches(req)
+		var match *rules.NetworkRule
+		if req.Method == http.MethodGet && req.ContentLength == 0 && (dest == "" || dest == "image") {
+			match = activeImages.Load().match(req)
+		}
+		candidate := match != nil && !match.Whitelist
+		if match != nil && match.Whitelist && dest == "image" {
+			allowRule = match.Text()
+		}
 		if candidate && dest == "image" {
-			report(req, true, start, 0)
+			report(req, true, start, 0, match.Text())
 			io.WriteString(client, imageBlocked)
 			return true
 		}
 		headSize := int64(len(head))
 		if sent, err := io.CopyN(remote, in, headSize+req.ContentLength); err != nil {
-			report(req, false, start, max(0, sent-headSize))
+			allowed(max(0, sent-headSize))
 			return true
 		}
 		remote.SetReadDeadline(time.Now().Add(15 * time.Second))
 		reply := peekHead(out)
 		remote.SetReadDeadline(time.Time{})
 		if reply == nil {
-			report(req, false, start, -1)
+			allowed(-1)
 			return false
 		}
 		res, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(reply)), req)
 		responseOK := err == nil && res.ProtoMajor == 1 && res.StatusCode >= 200
-		blocked := candidate && responseOK && strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "image/")
-		if blocked {
-			report(req, true, start, 0)
+		image := responseOK && strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "image/")
+		if image && match != nil && match.Whitelist {
+			allowRule = match.Text()
+		}
+		if candidate && image {
+			report(req, true, start, 0, match.Text())
 			io.WriteString(client, imageBlocked)
 			return true
 		}
 		// A new request can only be distinguished after a known body boundary.
 		if !responseOK {
-			report(req, false, start, -1)
+			allowed(-1)
 			return false
 		}
 		if res.Body == http.NoBody {
@@ -205,23 +216,23 @@ func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, report func(
 			// since any read-ahead has already reached the client as well.
 			observed, err := http.ReadResponse(bufio.NewReader(io.TeeReader(out, client)), req)
 			if err != nil {
-				report(req, false, start, -1)
+				allowed(-1)
 				return false
 			}
 			n, err := io.Copy(io.Discard, observed.Body)
 			if err != nil {
-				report(req, false, start, -1)
+				allowed(-1)
 			} else {
-				report(req, false, start, req.ContentLength+n)
+				allowed(req.ContentLength+n)
 			}
 			return false
 		}
 		if _, err = io.CopyN(client, out, int64(len(reply))); err != nil {
-			report(req, false, start, req.ContentLength)
+			allowed(req.ContentLength)
 			return true
 		}
 		n, err := io.CopyN(client, out, res.ContentLength)
-		report(req, false, start, req.ContentLength+n)
+		allowed(req.ContentLength+n)
 		if err != nil {
 			return true
 		}

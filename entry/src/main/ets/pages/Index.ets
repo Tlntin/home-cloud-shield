@@ -17,10 +17,11 @@ import { geoLocationManager } from '@kit.LocationKit';
 import { webview } from '@kit.ArkWeb';
 import { taskpool, util } from '@kit.ArkTS';
 import { formatTunnelLine, TunnelLogLabels } from '../data/DebugLogFiles';
-import { formatHTTPSURLRule, HTTPSInspectionMigration, NetworkRequestActivity, migrateHTTPSInspection, readNetworkActivity,
-  formatTraffic, REQUEST_PAGE_SIZE, requestPageCount, requestPageIndex, RequestSort, sortRequests, trafficTotal,
+import { formatHTTPSURLRule, HTTPSInspectionMigration, NetworkRequestActivity, migrateHTTPSInspection,
+  formatTraffic, REQUEST_PAGE_SIZE, requestPageCount, requestPageIndex, RequestSort,
   withoutHTTPSURLRules } from '../data/HTTPSActivity';
-import { discardRequestHistory, exportRequestHistory, readRequestPage, RequestPage } from '../data/NetworkHistory';
+import { RequestIndex, RequestQuery } from '../data/NetworkHistoryDb';
+import { exportRequestHistory, readRequestPage, RequestPage, RequestResult } from '../data/NetworkHistory';
 import { writeDebugHistory } from '../data/DebugLogExport';
 import { dnsLogDb, DnsLogRow, DnsLogSummary } from '../data/DnsLogDb';
 import { dnsStats } from '../data/DnsStats';
@@ -661,6 +662,7 @@ interface NativeStats {
 }
 
 interface StatusSnapshot {
+  httpsRulesSignature?: string;
   phase: string;
   running: boolean;
   note: string;
@@ -1104,6 +1106,20 @@ struct Index {
   @State requestHistoryChanged: boolean = false;
   private requestSequence = new taskpool.SequenceRunner();
   private requestRevision: number = 0;
+  private requestIndex?: RequestIndex;
+  private requestBusy: boolean = false;
+  private pendingRequest?: RequestQuery;
+  private requestSearchTimer: number = -1;
+  private lastTunnelSignature: string = '';
+  private lastRequestCheck: number = 0;
+  @State requestFilter: QueryActionFilter = 'all';
+  @State requestSearch: string = '';
+  @State requestRuleFeedback: string = '';
+  private pendingHTTPSRuleSignature: string = '';
+  private pendingHTTPSRuleSince: number = 0;
+  @State networkTotal: number = 0;
+  @State networkBlocked: number = 0;
+  @State networkTraffic: string = '0 B';
   private requestScroller: Scroller = new Scroller();
   private networkActivityClearBefore: number = 0;
   private appTunnelAvailable: boolean = vpnclientbridge.appTunnelAvailable();
@@ -4303,15 +4319,35 @@ struct Index {
 
   private saveHTTPSActivityRule(url: string, allow: boolean): void {
     const rule: string = formatHTTPSURLRule(url, allow);
+    this.pendingHTTPSRuleSignature = '';
     if (rule.length === 0 || this.saveQuickRule(rule, formatHTTPSURLRule(url, !allow), allow, true) === undefined) {
+      this.requestRuleFeedback = this.t('saveRulesFailed');
       return;
     }
     const profileId: string = allow ? CUSTOM_ALLOW_RULE_PROFILE_ID : CUSTOM_BLOCK_RULE_PROFILE_ID;
     const enabled: boolean = this.ruleProfiles.some((item: RuleProfile) => item.id === profileId && item.enabled);
-    this.ensurePromptAction()?.showToast({ message: enabled ?
-      this.tri('Saved in Custom rules', '已保存到自定义规则', '已儲存到自訂規則') :
-      this.tri('Saved. Enable its rule list in Configuration.', '已保存。请在配置页启用对应的规则列表。',
-        '已儲存。請在設定頁啟用對應的規則清單。') });
+    const domains = this.httpsPaths.trim().toLowerCase().split('\n').map((line: string) => line.trim().split('/')[0]);
+    if (!enabled) {
+      this.requestRuleFeedback = this.tri('Saved. Enable its rule list in Configuration.',
+        '已保存。请在配置页启用对应的规则列表。', '已儲存。請在設定頁啟用對應的規則清單。');
+    } else if (!this.status.running || !this.httpsProxyConfigured()) {
+      this.requestRuleFeedback = this.tri('Saved. Start Full VPN with HTTPS proxy to apply.',
+        '已保存。请开启全量 VPN 和 HTTPS 代理。', '已儲存。請開啟全量 VPN 和 HTTPS 代理。');
+    } else if (this.httpsPaths.trim() && !domains.includes(HTTPS_ALL_HOSTS) && !domains.includes(url.split('/')[2])) {
+      this.requestRuleFeedback = this.tri('Saved. This host is outside the HTTPS proxy scope.',
+        '已保存。该域名不在 HTTPS 代理范围内。', '已儲存。該網域不在 HTTPS 代理範圍內。');
+    } else {
+      this.requestRuleFeedback = this.tri('Saved. Waiting for VPN to load the rule…',
+        '已保存，等待 VPN 加载规则…', '已儲存，等待 VPN 載入規則…');
+      try {
+        const stat = fileIo.statSync(this.rulesFilePath);
+        this.pendingHTTPSRuleSignature = `${stat.ino}:${stat.mtime}:${stat.size}`;
+        this.pendingHTTPSRuleSince = Date.now();
+        this.touchUiWatch(true);
+      } catch (_) {
+        this.requestRuleFeedback = this.t('saveRulesFailed');
+      }
+    }
   }
 
   private confirmAddRuleForDomain(domain: string): void {
@@ -4796,60 +4832,133 @@ struct Index {
     }
   }
 
-  private openRequestHistory(): void {
-    this.refreshDebugLog();
+  private openRequestHistory(filter: QueryActionFilter = 'all'): void {
+    this.requestFilter = filter;
+    this.requestSearch = '';
     this.showNetworkActivity = true;
     this.loadRequestPage(0, this.requestSort, true);
   }
 
   private refreshRequestHistory(): void {
-    this.refreshDebugLog();
+    clearTimeout(this.requestSearchTimer);
     this.requestScroller.scrollEdge(Edge.Top);
     this.loadRequestPage(0, this.requestSort, true);
   }
 
   private closeRequestHistory(): void {
-    this.requestRevision++;
     this.showNetworkActivity = false;
     this.requestHistory = { total: 0, groups: 0, page: 0, rows: [] };
-    this.requestLoading = false;
     this.requestExporting = false;
     this.networkActivityFeedback = '';
-    this.requestSequence.execute(new taskpool.Task(discardRequestHistory)).catch(() => {});
+    this.requestRuleFeedback = '';
+    this.pendingHTTPSRuleSignature = '';
+    clearTimeout(this.requestSearchTimer);
+    this.loadRequestPage(0, 'time', true);
   }
 
-  private async loadRequestPage(page: number, sort: RequestSort, rebuild: boolean = false): Promise<void> {
+  private requestQuery(page: number, sort: RequestSort, refresh: boolean = false): RequestQuery {
+    return this.showNetworkActivity ?
+      { page: page, sort: sort, filter: this.requestFilter, search: this.requestSearch.trim(), preview: false, refresh: refresh } :
+      { page: 0, sort: 'time', filter: 'all', search: '', preview: true, refresh: true };
+  }
+
+  private tunnelSignature(): string {
+    try {
+      const stat = fileIo.statSync(this.appTunnelLogFilePath);
+      return `${stat.ino}:${stat.size}:${stat.mtime}`;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  private refreshRequestIndex(): void {
+    if (this.requestBusy || this.requestExporting || this.requestLoading) {
+      return;
+    }
+    const changed = this.lastTunnelSignature !== this.tunnelSignature();
+    if (!changed && Date.now() - this.lastRequestCheck < LOG_MAINTENANCE_INTERVAL_MS) {
+      return;
+    }
+    if (this.showNetworkActivity && (this.requestHistory.page > 0 || this.requestScroller.currentOffset().yOffset > 1)) {
+      if (changed) {
+        this.requestHistoryChanged = true;
+      }
+      return;
+    }
+    this.loadRequestPage(0, this.requestSort, true, true);
+  }
+
+  private async loadRequestPage(page: number, sort: RequestSort, refresh: boolean = false, auto: boolean = false): Promise<void> {
     const revision = ++this.requestRevision;
-    this.requestLoading = true;
-    this.networkActivityFeedback = '';
+    const query = this.requestQuery(page, sort, refresh);
+    if (!auto) {
+      this.requestLoading = !query.preview;
+      this.networkActivityFeedback = '';
+    }
+    if (this.requestBusy) {
+      this.pendingRequest = query;
+      return;
+    }
+    this.requestBusy = true;
+    if (query.refresh) {
+      this.lastTunnelSignature = this.tunnelSignature();
+      this.lastRequestCheck = Date.now();
+    }
     const cutoff = Math.max(logCutoff(this.logRetentionDays), this.networkActivityClearBefore);
     try {
-      const refresh = rebuild || this.requestHistoryFailed;
-      if (refresh) {
-        this.requestHistoryChanged = false;
-      }
-      const task = new taskpool.Task(readRequestPage, this.appTunnelLogFilePath, cutoff, sort, page, refresh);
-      const result = await this.requestSequence.execute(task) as RequestPage;
+      const task = this.requestIndex === undefined ?
+        new taskpool.Task(readRequestPage, this.appTunnelLogFilePath, cutoff, query) :
+        new taskpool.Task(readRequestPage, this.appTunnelLogFilePath, cutoff, query, this.requestIndex);
+      const result = await this.requestSequence.execute(task) as RequestResult;
+      this.requestIndex = result.index;
       if (revision !== this.requestRevision) {
         return;
       }
-      this.requestSort = sort;
-      this.requestHistory = result;
-      this.requestHistoryFailed = false;
-      if (!rebuild) {
-        this.requestScroller.scrollEdge(Edge.Top);
+      this.networkTotal = result.index.total;
+      this.networkBlocked = result.index.blocked;
+      this.networkTraffic = result.index.known === 0 && result.index.total > 0 ? '—' :
+        (result.index.known < result.index.total ? '≥ ' : '') + formatTraffic(result.index.bytes);
+      if (this.requestHistoryFailed) {
+        this.networkActivityFeedback = '';
       }
-    } catch (_) {
-      if (revision === this.requestRevision) {
-        const preview = sortRequests(this.recentNetworkRequests, sort);
-        this.requestHistory = { total: this.recentNetworkRequests.length, groups: preview.length, page: 0, rows: preview };
+      this.requestHistoryFailed = false;
+      if (query.refresh) {
+        this.requestHistoryChanged = false;
+      }
+      if (query.preview || (query.filter === 'all' && query.page === 0 && query.sort === 'time' && !query.search)) {
+        if (this.recentNetworkRequests[0]?.key !== result.data.rows[0]?.key ||
+          this.recentNetworkRequests[0]?.ts !== result.data.rows[0]?.ts ||
+          this.recentNetworkRequests[0]?.url !== result.data.rows[0]?.url) {
+          this.recentNetworkRequests = result.data.rows.slice(0, 1);
+        }
+      }
+      if (!query.preview) {
         this.requestSort = sort;
+        if (!auto || result.data.total !== this.requestHistory.total || result.data.rows.some((row: NetworkRequestActivity,
+          n: number) => row.key !== this.requestHistory.rows[n]?.key || row.count !== this.requestHistory.rows[n]?.count ||
+          row.ts !== this.requestHistory.rows[n]?.ts || row.rule !== this.requestHistory.rows[n]?.rule ||
+          row.bytes !== this.requestHistory.rows[n]?.bytes || row.url !== this.requestHistory.rows[n]?.url)) {
+          this.requestHistory = result.data;
+        }
+        if (!refresh) {
+          this.requestScroller.scrollEdge(Edge.Top);
+        }
+      }
+    } catch (err) {
+      this.requestIndex = undefined;
+      if (revision === this.requestRevision) {
         this.requestHistoryFailed = true;
-        this.networkActivityFeedback = this.tri('History unavailable. Showing preview only. Tap refresh to retry.',
-          '历史读取失败，当前仅显示预览。请点击刷新重试。', '歷史讀取失敗，目前僅顯示預覽。請點擊重新整理重試。');
+        this.networkActivityFeedback = this.tri('History unavailable. Tap refresh to retry.',
+          '历史读取失败，请点击刷新重试。', '歷史讀取失敗，請點擊重新整理重試。');
+        this.appendDebugLog(`==/vpn_ui/request_history_error/ ${this.errorMessage(err)}`);
       }
     } finally {
-      if (revision === this.requestRevision) {
+      this.requestBusy = false;
+      const pending = this.pendingRequest;
+      this.pendingRequest = undefined;
+      if (pending !== undefined) {
+        this.loadRequestPage(pending.page, pending.sort, pending.refresh);
+      } else {
         this.requestLoading = false;
       }
     }
@@ -4878,6 +4987,7 @@ struct Index {
       this.networkActivityFeedback = this.tri('No requests to export', '没有可导出的请求', '沒有可匯出的請求');
       return;
     }
+    clearTimeout(this.requestSearchTimer);
     const revision = this.requestRevision;
     const id = util.generateRandomUUID(true);
     const snapshot = `${this.getHostContext().cacheDir}/http_requests_${id}.txt`;
@@ -4885,7 +4995,7 @@ struct Index {
     this.networkActivityFeedback = this.tri('Preparing history…', '正在整理历史请求…', '正在整理歷史請求…');
     try {
       await this.requestSequence.execute(new taskpool.Task(exportRequestHistory, snapshot,
-        this.t('allowedTag'), this.t('blockedTag')));
+        this.t('allowedTag'), this.t('blockedTag'), this.requestQuery(0, this.requestSort)));
       if (revision !== this.requestRevision) {
         return;
       }
@@ -4923,7 +5033,15 @@ struct Index {
               return;
             }
             this.networkActivityClearBefore = cutoff;
+            clearTimeout(this.requestSearchTimer);
+            this.pendingHTTPSRuleSignature = '';
+            this.requestRuleFeedback = '';
             this.recentNetworkRequests = [];
+            this.networkTotal = 0;
+            this.networkBlocked = 0;
+            this.networkTraffic = '0 B';
+            this.requestFilter = 'all';
+            this.requestSearch = '';
             this.requestHistory = { total: 0, groups: 0, page: 0, rows: [] };
             this.loadRequestPage(0, this.requestSort, true);
             this.networkActivityFeedback = this.tri('Recent requests cleared', '已清理最近请求', '已清理最近請求');
@@ -6144,6 +6262,16 @@ struct Index {
           this.vpnStartTimedOut = true;
         }
       }
+      if (this.pendingHTTPSRuleSignature.length > 0 && this.showNetworkActivity) {
+        if (this.status.running && snapshot.httpsRulesSignature === this.pendingHTTPSRuleSignature) {
+          this.pendingHTTPSRuleSignature = '';
+          this.requestRuleFeedback = this.tri('VPN loaded the rule. It applies to new requests only.',
+            'VPN 已加载规则。请重新请求该网址，历史结果保持不变。', 'VPN 已載入規則。請重新請求該網址，歷史結果保持不變。');
+        } else if (now - this.pendingHTTPSRuleSince > 5000) {
+          this.requestRuleFeedback = this.tri('Saved. VPN has not confirmed loading the rule.',
+            '已保存，VPN 尚未确认加载。请检查代理状态。', '已儲存，VPN 尚未確認載入。請檢查代理狀態。');
+        }
+      }
       if (!this.status.running) {
         this.stopping = false;
       }
@@ -6477,15 +6605,7 @@ struct Index {
     const connections = this.logPreviewTail(this.appTunnelLogFilePath).split('\n');
     // A writer may still be appending the final line. History also requires LF.
     connections.pop();
-    const recent: NetworkRequestActivity[] = readNetworkActivity(connections,
-      Math.max(cutoff, this.networkActivityClearBefore), 60);
-    if (recent.length !== this.recentNetworkRequests.length || recent.some((item: NetworkRequestActivity, i: number) =>
-      item.key !== this.recentNetworkRequests[i].key)) {
-      this.recentNetworkRequests = recent;
-      if (this.showNetworkActivity) {
-        this.requestHistoryChanged = true;
-      }
-    }
+    this.refreshRequestIndex();
     const labels = this.tunnelLogLabels();
     let connectionCount = 0;
     for (let i = connections.length - 1; i >= 0 && connectionCount < 50; i--) {
@@ -11090,13 +11210,15 @@ struct Index {
     return this.tri('Recent HTTP(S) requests', '最近 HTTP(S) 请求', '最近 HTTP(S) 請求');
   }
 
-  private networkActivityCountLabel(): string {
-    const count: number = this.recentNetworkRequests.length;
-    return this.tri(`Preview · ${count} requests`, `预览 · 最近 ${count} 条`, `預覽 · 最近 ${count} 筆`);
+  private networkActivityCount(blocked: boolean): number {
+    return blocked ? this.networkBlocked : this.networkTotal - this.networkBlocked;
   }
 
-  private networkActivityCount(blocked: boolean): number {
-    return this.recentNetworkRequests.filter((item: NetworkRequestActivity) => item.blocked === blocked).length;
+  private requestRuleLabel(item: NetworkRequestActivity): string {
+    if (!item.rule) {
+      return this.tri('Rule unavailable in older logs', '旧记录未保存命中规则', '舊記錄未儲存命中規則');
+    }
+    return item.rule === '-' ? this.tri('Default allow', '默认放行', '預設允許') : item.rule;
   }
 
   private requestActivityBadgeText(blocked: boolean, source: string): string {
@@ -11146,6 +11268,10 @@ struct Index {
         .width('100%')
         .fontSize(14)
         .fontColor(this.primaryTextColor())
+        .wordBreak(WordBreak.BREAK_ALL)
+        .textSelectable(TextSelectableMode.SELECTABLE_UNFOCUSABLE)
+      Text(`${this.t('rulePrefix')} · ${this.requestRuleLabel(item)}`)
+        .width('100%').fontSize(12).fontColor(this.secondaryTextColor())
         .wordBreak(WordBreak.BREAK_ALL)
         .textSelectable(TextSelectableMode.SELECTABLE_UNFOCUSABLE)
       Row({ space: 8 }) {
@@ -11219,13 +11345,42 @@ struct Index {
       }
       .width('100%')
       .enabled(!this.requestLoading && !this.requestExporting)
-      if (this.requestHistory.total > 0) {
-        Text(this.requestSort === 'count' ?
-          this.tri('Grouped by method, URL and result. Time shows the latest request.',
-            '按方法、网址和放行或屏蔽结果合并，显示最近一次请求时间。',
-            '依方法、網址和允許或封鎖結果合併，顯示最近一次請求時間。') :
-          this.tri('Traffic counts request and response bodies. — means unavailable.',
-            '流量统计请求和响应正文，— 表示无法计量。', '流量統計請求與回應本文，— 表示無法計量。'))
+      TextInput({ placeholder: this.tri('Search URL or rule', '搜索网址或命中规则', '搜尋網址或命中規則'),
+        text: this.requestSearch })
+        .width('100%').height(40).fontSize(14).backgroundColor(this.sheetInputSurfaceTone())
+        .enabled(!this.requestExporting)
+        .onChange((value: string) => {
+          this.requestSearch = value;
+          this.requestLoading = true;
+          clearTimeout(this.requestSearchTimer);
+          this.requestSearchTimer = setTimeout(() => this.refreshRequestHistory(), 220);
+        })
+      Row({ space: 6 }) {
+        ForEach(['all', 'allowed', 'blocked'] as QueryActionFilter[], (filter: QueryActionFilter) => {
+          Button(filter === 'all' ? this.t('allWithCount', this.networkTotal) :
+            this.requestActivityBadgeText(filter === 'blocked', 'network'))
+            .height(36).layoutWeight(1).fontSize(12)
+            .fontColor(this.requestFilter === filter ? this.accentBlueTone() : this.secondaryTextColor())
+            .backgroundColor(this.requestFilter === filter ? this.selectedChipSurfaceTone() : this.sheetInputSurfaceTone())
+            .border({ width: this.requestFilter === filter ? 1.5 : 1,
+              color: this.requestFilter === filter ? this.selectedOutlineTone() : this.sheetBorderTone() })
+            .onClick(() => {
+              this.requestFilter = filter;
+              this.refreshRequestHistory();
+            })
+        }, (filter: QueryActionFilter) => filter)
+      }
+      .width('100%').enabled(!this.requestExporting)
+      if (this.requestRuleFeedback.length > 0) {
+        Text(this.requestRuleFeedback).fontSize(12).fontColor(this.accentBlueTone()).width('100%')
+      } else if (this.requestSort === 'count') {
+        Text(this.tri('Grouped by method, URL, result and rule. Time shows the latest request.',
+          '按方法、网址、结果和命中规则合并，显示最近一次请求时间。',
+          '依方法、網址、結果和命中規則合併，顯示最近一次請求時間。'))
+          .fontSize(12).fontColor(this.mutedTextColor()).width('100%')
+      } else if (this.requestSort === 'traffic') {
+        Text(this.tri('Traffic counts request and response bodies. — means unavailable.',
+          '流量统计请求和响应正文，— 表示无法计量。', '流量統計請求與回應本文，— 表示無法計量。'))
           .fontSize(12).fontColor(this.mutedTextColor()).width('100%')
       }
       if (this.requestHistoryChanged && !this.requestLoading && !this.requestHistoryFailed) {
@@ -11243,7 +11398,8 @@ struct Index {
           .width('100%')
       }
       if (!this.requestLoading && this.requestHistory.total === 0 && !this.requestHistoryFailed) {
-        Text(this.tri('No HTTP(S) requests yet. Use a selected app with Full VPN running.',
+        Text(this.networkTotal > 0 ? this.tri('No matching requests', '没有符合条件的请求', '沒有符合條件的請求') :
+          this.tri('No HTTP(S) requests yet. Use a selected app with Full VPN running.',
           '暂无 HTTP(S) 请求。开启全量 VPN 后，在「仅代理」中使用所选应用。',
           '暫無 HTTP(S) 請求。開啟全量 VPN 後，在「僅代理」中使用所選應用程式。'))
           .width('100%')
@@ -11284,9 +11440,11 @@ struct Index {
             .fontSize(18)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.primaryTextColor())
-          Text(this.recentNetworkRequests.length === 0 ?
+          Text(this.requestHistoryFailed ? this.tri('History unavailable', '历史读取失败', '歷史讀取失敗') :
+            this.networkTotal === 0 ?
             this.tri('View request history', '查看历史请求', '查看歷史請求') :
-            this.networkActivityCountLabel())
+            this.tri(`${this.networkTotal} requests`, `共 ${this.networkTotal} 条`, `共 ${this.networkTotal} 筆`) +
+              (this.recentNetworkRequests.length > 0 ? ' · ' + this.formatQueryTimestamp(this.recentNetworkRequests[0].ts).slice(5) : ''))
             .fontSize(12)
             .fontColor(this.mutedTextColor())
         }
@@ -11299,10 +11457,12 @@ struct Index {
       .width('100%')
       .onClick(() => this.openRequestHistory())
       Row({ space: 8 }) {
-        this.RequestActivityBadge(false, 'network')
-        this.RequestActivityBadge(true, 'network')
+        Row() { this.RequestActivityBadge(false, 'network') }
+          .onClick(() => this.openRequestHistory('allowed'))
+        Row() { this.RequestActivityBadge(true, 'network') }
+          .onClick(() => this.openRequestHistory('blocked'))
         Blank()
-        Text(`${this.tri('Traffic', '流量', '流量')} ${trafficTotal(this.recentNetworkRequests)}`)
+        Text(`${this.tri('Traffic', '流量', '流量')} ${this.networkTraffic}`)
           .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.selectedChipTextTone())
           .padding({ left: 10, right: 10, top: 5, bottom: 5 })
           .backgroundColor(this.coolChipSurfaceTone()).borderRadius(10)

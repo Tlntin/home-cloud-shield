@@ -179,6 +179,7 @@ interface NativeStats {
 }
 
 interface StatusSnapshot {
+  httpsRulesSignature: string;
   phase: string;
   running: boolean;
   note: string;
@@ -1142,6 +1143,11 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private watchUiResume(): void {
     try {
       const watcher = fileIo.createWatcher(this.uiWatchFilePath, CLOSE_WRITE_EVENT, () => {
+        // Saving a URL rule also touches this marker. Keep the periodic
+        // signature check as a fallback for missed events.
+        if (!this.closing && !this.reconfiguring && this.tunFd >= 0 && this.httpsPaths.length > 0) {
+          this.reloadHTTPSURLRules(false, this.httpsPaths);
+        }
         if (!this.closing && this.pumpIntervalMs > 1000) {
           this.startStatusPump();
         }
@@ -1879,6 +1885,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     const error: string | undefined = vpnclientbridge.reloadHTTPSURLRules(paths.length > 0 ? this.rulesFilePath : '');
     if (error === undefined) {
       this.lastHTTPSRulesSignature = signature;
+      if (!force) {
+        this.appendDebugLog('==/vpn_ext/https_rules_reloaded/');
+      }
     }
     return error;
   }
@@ -1990,6 +1999,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     this.lastNote = note;
     this.lastStatusWriteMs = Date.now();
     const snapshot: StatusSnapshot = {
+      httpsRulesSignature: running && this.httpsPaths.length > 0 ? this.lastHTTPSRulesSignature : '',
       phase: phase,
       running: running,
       note: note,

@@ -9,6 +9,23 @@ export default function networkActivityTest() {
     const get = '\tHTTPS\tallowed\t192.0.2.1:443\tGET example.org/feed';
     const first = time + get;
     const last = '2026-12-13T01:00:01.000Z' + get + '\t1024';
+    it('keeps historical decisions and rule text separate even beyond 60 later allows', 0, () => {
+      const rule = '|https://example.org/feed|';
+      const rows = [first.replace('allowed', 'blocked') + '\t0\t' + rule, first, first + '\t10\t@@' + rule];
+      for (let n = 0; n < 120; n++) {
+        rows.push(last + '\t-');
+      }
+      const entries = readNetworkActivity(rows, 0, rows.length);
+      expect(entries.length).assertEqual(123);
+      expect(entries[122].blocked).assertEqual(true);
+      expect(entries[122].rule).assertEqual(rule);
+      expect(entries[121].rule).assertEqual('');
+      expect(entries[120].rule).assertEqual('@@' + rule);
+      expect(entries[0].rule).assertEqual('-');
+      expect(sortRequests(entries, 'count').length).assertEqual(4);
+      expect(readNetworkActivity([first + '\t-\t-', first + '\tbad\t-'], 0, 2).length).assertEqual(1);
+    });
+
     it('orders by request start even when responses finish out of order', 0, () => {
       const rows = [last, first, first];
       const recent = readNetworkActivity(rows, 0, 3);

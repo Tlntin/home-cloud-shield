@@ -434,8 +434,8 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 	}
 	if dst.Port() == 80 {
 		in, out := bufio.NewReaderSize(client, 32768), bufio.NewReaderSize(remote, 32768)
-		if relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64) {
-			t.recordPlainHTTP(req, dst, blocked, start, size)
+		if relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64, rule string) {
+			t.recordPlainHTTP(req, dst, blocked, start, size, rule)
 		}) {
 			return
 		}
@@ -458,7 +458,20 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 	<-done
 }
 
-func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, blocked bool, start time.Time, size int64) {
+// A dash in the rule column denotes a default decision. Older logs have no such column.
+func activityFields(size int64, rule string) string {
+	if rule == "" {
+		rule = "-"
+	} else if strings.ContainsAny(rule, "\t\r\n") {
+		rule = strings.Join(strings.Fields(rule), " ")
+	}
+	if size < 0 {
+		return "\t-\t" + rule
+	}
+	return fmt.Sprintf("\t%d\t%s", size, rule)
+}
+
+func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, blocked bool, start time.Time, size int64, rule string) {
 	authority, err := url.Parse("http://" + req.Host)
 	if err != nil || authority.Host != req.Host || authority.Hostname() == "" || len(req.Host) > 260 {
 		return
@@ -472,10 +485,7 @@ func (t *appTunnel) recordPlainHTTP(req *http.Request, dst netip.AddrPort, block
 		action = "blocked"
 	}
 	message := req.Method + " " + strings.ToLower(authority.Host) + path
-	if size >= 0 {
-		message += fmt.Sprintf("\t%d", size)
-	}
-	t.recordAt(start, "HTTP", action, dst, message)
+	t.recordAt(start, "HTTP", action, dst, message+activityFields(size, rule))
 }
 
 func (t *appTunnel) handleUDP(client *net.TCPConn, sourcePort uint16) {

@@ -74,16 +74,23 @@ func compileHTTPSURLRules(text string) *httpsURLRules {
 	return compiled
 }
 
-func (r *httpsURLRules) decision(key string, scopeBlocked bool) bool {
+func (r *httpsURLRules) decision(key string, scopeBlocked bool) (blocked bool, rule string) {
 	if r != nil {
-		if allow, matched := r.custom[key]; matched {
-			return !allow
+		allow, matched := r.custom[key]
+		if !matched {
+			allow, matched = r.imported[key]
 		}
-		if allow, matched := r.imported[key]; matched {
-			return !allow
+		if matched {
+			if allow {
+				return false, "@@|https://" + key + "|"
+			}
+			return true, "|https://" + key + "|"
 		}
 	}
-	return scopeBlocked
+	if scopeBlocked {
+		return true, key
+	}
+	return false, ""
 }
 
 func validHTTPSHost(host string) bool {
@@ -487,8 +494,9 @@ func (t *appTunnel) serveHTTPS(client *tls.Conn, origin net.Conn, dst netip.Addr
 			http.Error(w, "Unsupported HTTPS request", http.StatusNotImplemented)
 			return
 		}
-		if activeHTTPSURLRules.Load().decision(host+path, paths[path]) {
-			t.record("HTTPS", "blocked", dst, req.Method+" "+host+path+"\t0")
+		blocked, rule := activeHTTPSURLRules.Load().decision(host+path, paths[path])
+		if blocked {
+			t.record("HTTPS", "blocked", dst, req.Method+" "+host+path+activityFields(0, rule))
 			http.Error(w, "Blocked by HTTPS path rule", http.StatusForbidden)
 			return
 		}
@@ -504,7 +512,7 @@ func (t *appTunnel) serveHTTPS(client *tls.Conn, origin net.Conn, dst netip.Addr
 		down := &downloadWriter{ResponseWriter: w}
 		defer func() {
 			t.recordAt(start, "HTTPS", "allowed", dst,
-				fmt.Sprintf("%s %s%s\t%d", req.Method, host, path, up.bytes.Load()+down.bytes))
+				req.Method+" "+host+path+activityFields(up.bytes.Load()+down.bytes, rule))
 		}()
 		proxy.ServeHTTP(down, req)
 	})

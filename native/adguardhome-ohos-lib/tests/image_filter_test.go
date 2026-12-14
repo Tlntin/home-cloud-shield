@@ -46,7 +46,8 @@ func TestImagePolicy(t *testing.T) {
 		"cancel.test": false,
 	} {
 		r := &http.Request{Host: host, RequestURI: "/asset"}
-		if got := p.matches(r); got != want {
+		rule := p.match(r)
+		if got := rule != nil && !rule.Whitelist; got != want {
 			t.Errorf("%s got %v want %v", host, got, want)
 		}
 	}
@@ -60,7 +61,7 @@ func TestImageRelay(t *testing.T) {
 	const fetch = get + "Sec-Fetch-Dest: image\r\n" + end
 	const plain = get + end
 	const other = "GET /asset.jpg HTTP/1.1\r\nHost: b.test\r\n\r\n"
-	p, err := compileImages("||a.test^$image")
+	p, err := compileImages("||a.test^$image\n@@||b.test^$image")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,12 +82,24 @@ func TestImageRelay(t *testing.T) {
 			client, remote := &fakeImageConn{}, &fakeImageConn{}
 			in := bufio.NewReaderSize(strings.NewReader(tt.request), 32768)
 			out := bufio.NewReaderSize(strings.NewReader(tt.response), 32768)
-			if !relayPlainHTTP(client, remote, in, out, func(*http.Request, bool, time.Time, int64) {}) {
+			var decision string
+			if !relayPlainHTTP(client, remote, in, out, func(_ *http.Request, _ bool, _ time.Time, _ int64, rule string) {
+				decision = rule
+			}) {
 				io.Copy(remote, in)
 				io.Copy(client, out)
 			}
 			if client.String() != tt.want || remote.String() != tt.forwarded {
 				t.Fatalf("unexpected response %.100q or request %.100q", client.String(), remote.String())
+			}
+			want := ""
+			if strings.HasSuffix(tt.want, imageBlocked) {
+				want = "||a.test^$image"
+			} else if tt.request == other {
+				want = "@@||b.test^$image"
+			}
+			if decision != want {
+				t.Fatalf("recorded rule %q, want %q", decision, want)
 			}
 		})
 	}
@@ -111,7 +124,7 @@ func TestImageFragmentsAndReload(t *testing.T) {
 	}
 	done := make(chan bool, 1)
 	go func() {
-		done <- relayPlainHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote), func(*http.Request, bool, time.Time, int64) {})
+		done <- relayPlainHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote), func(*http.Request, bool, time.Time, int64, string) {})
 	}()
 	const get = "GET /asset HTTP/1.1\r\nHost: a.test\r\n\r\n"
 	const reply = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\npic"
@@ -174,8 +187,8 @@ func TestPlainHTTPActivity(t *testing.T) {
 			in := bufio.NewReader(strings.NewReader(tc.request))
 			out := bufio.NewReader(strings.NewReader(tc.response))
 			dst := netip.MustParseAddrPort("192.0.2.1:80")
-			if !relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64) {
-				tunnel.recordPlainHTTP(req, dst, blocked, start, size)
+			if !relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64, rule string) {
+				tunnel.recordPlainHTTP(req, dst, blocked, start, size, rule)
 			}) {
 				io.Copy(remote, in)
 				io.Copy(client, out)
@@ -196,7 +209,10 @@ func TestPlainHTTPActivity(t *testing.T) {
 				t.Fatalf("unexpected request count in activity log: %q", logged)
 			}
 			for i, message := range tc.activity {
-				if !strings.HasSuffix(lines[i], "\tHTTP\tallowed\t192.0.2.1:80\t"+message) {
+				if !strings.Contains(message, "\t") {
+					message += "\t-"
+				}
+				if !strings.HasSuffix(lines[i], "\tHTTP\tallowed\t192.0.2.1:80\t"+message+"\t-") {
 					t.Fatalf("unexpected activity row: %q", lines[i])
 				}
 			}

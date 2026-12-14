@@ -247,9 +247,17 @@ func TestHTTPSPaths(t *testing.T) {
 				t.Fatalf("response %d %s %q, error %v", resp.StatusCode, resp.Proto, body, err)
 			}
 			if tc.log != "" && tc.status == 200 {
-				tc.log += fmt.Sprintf("\t%d\n", uploaded+len(body))
+				rule := "-"
+				if tc.name == "profile_allow" {
+					rule = "@@|https://test.example/api/ads|"
+				}
+				tc.log += fmt.Sprintf("\t%d\t%s\n", uploaded+len(body), rule)
 			} else if tc.status == 403 {
-				tc.log += "\t0\n"
+				if tc.name == "profile_block" {
+					tc.log += "\t0\t|https://test.example/api/ads|\n"
+				} else {
+					tc.log += "\t0\ttest.example/api/ads\n"
+				}
 			}
 			logged, err := os.ReadFile(logPath)
 			// The client can receive the final body before the handler returns.
@@ -261,6 +269,40 @@ func TestHTTPSPaths(t *testing.T) {
 				(tc.log == "" && strings.Contains(string(logged), "\tHTTPS\t")) ||
 				(tc.log != "" && !strings.Contains(string(logged), tc.log)) {
 				t.Fatalf("unexpected log %q, error %v", logged, err)
+			}
+			if tc.name == "http2" {
+				// Only one client connection is accepted. Edits must affect the next
+				// stream and must not change the rule recorded for the first stream.
+				for _, allow := range []bool{false, true} {
+					rule, action, status := "|https://test.example/api/feed|", "blocked", 403
+					if allow {
+						rule, action, status = "@@"+rule, "allowed", 200
+					}
+					activeHTTPSURLRules.Store(compileHTTPSURLRules("! hcs:custom\n" + rule))
+					next, err := client.Get(url)
+					if err != nil {
+						t.Fatal(err)
+					}
+					io.Copy(io.Discard, next.Body)
+					next.Body.Close()
+					if next.StatusCode != status {
+						t.Fatalf("reloaded %s: got %d, want %d", rule, next.StatusCode, status)
+					}
+					for i := 0; i < 100; i++ {
+						tunnel.flushLog()
+						logged, err = os.ReadFile(logPath)
+						if err == nil && strings.Contains(string(logged), "\t"+rule+"\n") {
+							break
+						}
+						time.Sleep(time.Millisecond)
+					}
+					lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+					last := lines[len(lines)-1]
+					if !strings.Contains(last, "\tHTTPS\t"+action+"\t") || !strings.HasSuffix(last, "\t"+rule) ||
+						!strings.Contains(string(logged), tc.log) || strings.Contains(string(logged), "secret") {
+						t.Fatalf("wrong activity after live reload: %s", logged)
+					}
+				}
 			}
 		})
 	}
