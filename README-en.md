@@ -51,16 +51,18 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 
 ## Get and Install
 
-**Huawei AppGallery · [Join the v0.2.1 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb&invitationCode=56zMSsvLM0t)** (Chinese mainland)
+**Huawei AppGallery · [Join the v0.2.2 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899&invitationCode=56zMSsvLM0t)** (Chinese mainland)
 
-The invitation code is valid for **30 days**. If it expires, please [open an issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=Expired%20invitation%20code%20for%20v0.2.1) to request a new code.
+If the page says **“Task has not started” (任务未开始)**, this version is still under review. Please try again after approval.
+
+The test ends on **March 14, 2027 at 18:40**. Invitation codes are valid for **30 days**. The current code expires on **January 13, 2027 at 15:50** (both times in Beijing time). If it expires, please [open an issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=Expired%20invitation%20code%20for%20v0.2.2) to request a new code.
 
 <details>
-<summary>Show the v0.2.1 invitation code and how to build the link</summary>
+<summary>Show the v0.2.2 invitation code and how to build the link</summary>
 
 The link above includes the invitation code `56zMSsvLM0t`. If prompted, enter this code.
 
-To build the link manually, append `&invitationCode=56zMSsvLM0t` to the [v0.2.1 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb). For another version, use its own test URL and invitation code.
+To build the link manually, append `&invitationCode=56zMSsvLM0t` to the [v0.2.2 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899). For another version, use its own test URL and invitation code.
 
 ```text
 https://appgallery.huawei.com/link/invite-test-wap?taskId=TASK_ID&invitationCode=INVITATION_CODE
