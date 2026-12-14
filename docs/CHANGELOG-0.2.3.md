@@ -4,7 +4,7 @@
 
 ### 中文
 
-**修复长时间开启全量 VPN 后，新请求可能无法连接的问题。** 应用断开后，即使服务器迟迟没有响应，栖云盾也会释放连接。短暂的 DNS 查询结束后，空闲连接会更快回收，减少评论、章节等内容逐渐加载不出来的情况。
+**修复长时间开启全量 VPN 后，新请求可能无法连接的问题。** 应用断开后，即使服务器迟迟没有响应，栖云盾也会释放连接。短暂的 DNS 查询结束后，空闲连接会更快回收。
 
 - **降低后台开销。** 修复完整模式多次重启后，旧统计任务可能在整点持续占用 CPU 的问题。减少本地连接的保活探测，关闭过滤时释放闲置任务。
 - **改善切网后的恢复。** 修复 DNS 正在记录请求时，重建 VPN 可能卡住的问题。切换网络后会复查 DNS 和 IPv6 可用性，减少沿用旧设置导致的连接失败。全量 VPN 在仅支持 IPv4 的网络上会暂停返回 IPv6 地址，恢复双栈后按原设置处理。
@@ -14,7 +14,7 @@
 
 ### English
 
-**Fixed an issue that could prevent new connections after Full VPN had been running for a while.** When an app disconnects, the tunnel now releases the connection even if the server stays silent. It also frees idle DNS sessions sooner. These changes help prevent comments, chapters and other content from gradually failing to load.
+**Fixed an issue that could prevent new connections after Full VPN had been running for a while.** When an app disconnects, the tunnel now releases the connection even if the server stays silent. It also frees idle DNS sessions sooner.
 
 - **Reduced background activity.** Fixed a Full mode issue where old statistics tasks could keep the CPU busy at the start of an hour after multiple restarts. Local connections now send fewer keepalive probes, and stopping filtering releases idle tasks.
 - **Improved recovery after network changes.** Fixed a hang when the VPN restarted while DNS requests were being logged. The app rechecks DNS and IPv6 availability after a switch. On IPv4-only networks, Full VPN temporarily stops returning IPv6 addresses and restores your settings when dual-stack connectivity returns.
