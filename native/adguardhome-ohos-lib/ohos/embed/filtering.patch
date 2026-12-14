@@ -1,15 +1,30 @@
 --- a/filtering/filtering.go
 +++ b/filtering/filtering.go
-@@ -252,4 +252,7 @@
+@@ -252,4 +252,8 @@
  	rulesStorage    *filterlist.RuleStorage
  	filteringEngine *urlfilter.DNSEngine
 +
 +	// In-memory lists only, in allow, block order. Replaced under engineLock.
 +	customEngines [2]*urlfilter.DNSEngine
++	loadedSubscriptions int
  
  	rulesStorageAllow    *filterlist.RuleStorage
-@@ -815,4 +818,38 @@
- // Initialize urlfilter objects.
+@@ -766,1 +770,5 @@
+-func newRuleStorage(filters []Filter) (rs *filterlist.RuleStorage, err error) {
++func newRuleStorage(filters []Filter) (*filterlist.RuleStorage, error) {
++	return openRuleStorage(filters, nil)
++}
++
++func openRuleStorage(filters []Filter, loaded *int) (rs *filterlist.RuleStorage, err error) {
+@@ -803,2 +811,5 @@
+-			lists = append(lists, list)
+-		}
++			lists = append(lists, list)
++		}
++		if loaded != nil && f.ID != rulelist.URLFilterIDCustom {
++			(*loaded)++
++		}
+@@ -816,3 +827,38 @@
  func (d *DNSFilter) initFiltering(ctx context.Context, allowFilters, blockFilters []Filter) (err error) {
 +	// The app writes imported rules first, then the two custom profiles.
 +	// Keep custom lists independent so $important and $badfilter from a
@@ -45,15 +60,18 @@
 +		break
 +	}
 +
- 	rulesStorage, err := newRuleStorage(blockFilters)
+-	rulesStorage, err := newRuleStorage(blockFilters)
++	var loaded int
++	rulesStorage, err := openRuleStorage(blockFilters, &loaded)
  	if err != nil {
-@@ -835,4 +872,5 @@
+@@ -835,4 +881,6 @@
  		d.rulesStorage = rulesStorage
  		d.filteringEngine = filteringEngine
 +		d.customEngines = custom
++		d.loadedSubscriptions = loaded
  		d.rulesStorageAllow = rulesStorageAllow
  		d.filteringEngineAllow = filteringEngineAllow
-@@ -972,4 +1010,19 @@
+@@ -972,4 +1020,19 @@
  	// TODO(e.burkov):  Inspect if the above is true.
  	defer d.engineLock.RUnlock()
 +

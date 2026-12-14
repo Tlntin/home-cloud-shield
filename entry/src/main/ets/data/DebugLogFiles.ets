@@ -5,6 +5,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { archivedLogPaths } from './LogRetention';
 
 export interface TunnelLogLabels {
+  defaultAllow: string;
   allowed: string;
   blocked: string;
   failed: string;
@@ -19,7 +20,8 @@ export function formatTunnelLine(line: string, labels: TunnelLogLabels): string 
   }
   const action = fields[2] === 'blocked' ? labels.blocked : fields[2] === 'failed' ? labels.failed : labels.allowed;
   const size = sized && fields[5] !== '-' ? `, ${fields[5]} B` : '';
-  const rule = fields.length === 7 && fields[6] !== '-' ? `, ${fields[6]}` : '';
+  const rule = fields.length === 7 ? (fields[6] !== '-' ? `, ${fields[6]}` :
+    (fields[2] === 'allowed' ? `, ${labels.defaultAllow}` : '')) : '';
   const reason = fields.length >= 5 ? ` (${fields[4]}${size}${rule})` : '';
   return `${fields[0]} [TUN] ${fields[1].toUpperCase()} ${action} ${fields[3]}${reason}`;
 }

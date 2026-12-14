@@ -112,6 +112,8 @@ extern char* ShieldTunnelHTTPSCertificate(char* directory);
 extern char* ShieldTunnelSetHTTPSURLRules(char* path);
 extern void ShieldTunnelStop();
 extern uintptr_t ShieldRulesOpen(char* path, int allowlist, char** errText);
+extern void ShieldRulesActivate(uintptr_t id);
+extern int ShieldLoadedSubscriptions();
 extern void ShieldRulesClose(uintptr_t id);
 extern ShieldDecision ShieldRulesMatch(uintptr_t id, char* name, uint16_t qtype, void* wire, int size);
 

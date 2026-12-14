@@ -158,6 +158,7 @@ const LEGACY_DEFAULT_RULES_TEXT = [
 ].join('\n');
 
 interface NativeStats {
+  loadedSubscriptions?: number;
   running: boolean;
   tunFd: number;
   startedAtMs: number;
@@ -299,6 +300,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private lastNotifyConfigSignature: string = '';
   private notifyCountsFilePath: string = '';
   private lastNotifyCountsSignature: string = '';
+  private lastLoadedSubscriptions: number = -1;
   private notifyBaseCumAllowed: number = 0;
   private notifyBaseCumBlocked: number = 0;
   private notifyBaseNatAllowed: number = 0;
@@ -953,7 +955,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         if (nativeError !== undefined) {
           throw new Error(nativeError);
         }
-        this.appendDebugLog('==/vpn_ext/app_tunnel_started/');
+        this.appendDebugLog(`==/vpn_ext/app_tunnel_started/ apps=${this.appSplitBundles.length} host_check=true https_proxy=${httpsPaths.length > 0} dns_allowlist=${this.appSplitDnsAllowlist !== undefined}`);
       }
     } catch (err) {
       throw new Error(this.errorMessage(err));
@@ -2009,6 +2011,13 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       effectiveUpstream: this.upstreamDnsIp,
       upstreamAuto: this.upstreamAuto,
     };
+    const loaded = snapshot.nativeStats.loadedSubscriptions;
+    if (!running) {
+      this.lastLoadedSubscriptions = -1;
+    } else if (loaded !== undefined && loaded !== this.lastLoadedSubscriptions) {
+      this.lastLoadedSubscriptions = loaded;
+      this.appendDebugLog(`==/vpn_ext/subscriptions_loaded/ mode=${this.filterMode} count=${loaded}`);
+    }
     // A reader must never see a truncated heartbeat during a concurrent write.
     const pending = this.statusFilePath + '.pending';
     if (this.writeTextFile(pending, JSON.stringify(snapshot))) {

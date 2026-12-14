@@ -252,6 +252,7 @@ func StartEmbedded(confPath, workDir, logPath string, clientBuildFS fs.FS, start
 		go web.start(ctx)
 	}
 
+	globalContext.filters.AttachTunnel(true)
 	embedStarted = true
 
 	return nil
@@ -266,6 +267,7 @@ func StopEmbedded() {
 	if !embedStarted {
 		return
 	}
+	globalContext.filters.DetachTunnel()
 
 	ctx := context.Background()
 	cleanup(ctx)

@@ -5167,7 +5167,8 @@ struct Index {
   }
 
   private tunnelLogLabels(): TunnelLogLabels {
-    return { allowed: this.t('allowed'), blocked: this.t('blocked'), failed: this.tri('Failed', '失败', '失敗') };
+    return { allowed: this.t('allowed'), blocked: this.t('blocked'), failed: this.tri('Failed', '失败', '失敗'),
+      defaultAllow: this.tri('Allowed by default', '默认放行', '預設放行') };
   }
 
   private async exportRulesFile(): Promise<void> {
@@ -13223,9 +13224,9 @@ struct Index {
             glyph: '⇄', iconBg: this.softPanelTone(), iconFg: this.accentBlueTone(),
             title: this.tri('Full VPN (experimental)', '全量 VPN（实验）', '全量 VPN（實驗）'),
             desc: this.appTunnelAvailable ?
-              this.tri('Works with both DNS engines. Routes TCP and UDP in selected-app mode.',
-                '轻量和完整模式均可使用。在「仅代理」模式下接管所选应用的 TCP 和 UDP。',
-                '輕量與完整模式均可使用。在「僅代理」模式下接管所選應用程式的 TCP 和 UDP。') :
+              this.tri('Only routes TCP and UDP for apps selected in Per-app routing → Only. Other apps connect directly.',
+                '只接管「分应用代理 → 仅代理」中勾选应用的 TCP 和 UDP 流量，未勾选的应用直连。',
+                '只接管「分應用代理 → 僅代理」中勾選應用程式的 TCP 和 UDP 流量，未勾選的應用程式直連。') :
               this.tri('The tunnel core is unavailable in this build.', '当前安装包缺少全量 VPN 内核。',
                 '目前的安裝套件缺少全量 VPN 核心。')
           })
@@ -13234,6 +13235,18 @@ struct Index {
             .onChange((enabled: boolean) => this.saveAppTunnel(enabled, false))
         }
         .width('100%')
+        if (this.appTunnelEnabled && this.appTunnelAvailable && !this.proxyModeEnabled) {
+          Text(this.appSplitMode === 'only' && this.appSplitEnabledBundles().length > 0 ?
+            this.tri(`Selected apps: ${this.appSplitEnabledBundles().length}. HTTP and visible TLS host names are checked against DNS rules.`,
+              `已选 ${this.appSplitEnabledBundles().length} 个应用。会用 DNS 规则复查 HTTP 和 TLS 握手中可见的域名。`,
+              `已選 ${this.appSplitEnabledBundles().length} 個應用程式。會用 DNS 規則複查 HTTP 和 TLS 握手中可見的網域。`) :
+            this.tri('Full VPN is inactive. Choose apps under Per-app routing → Only.',
+              '全量 VPN 尚未生效，请到「分应用代理 → 仅代理」勾选应用。',
+              '全量 VPN 尚未生效，請到「分應用代理 → 僅代理」勾選應用程式。'))
+            .width('100%')
+            .fontSize(13)
+            .fontColor(this.secondaryTextColor())
+        }
         Divider().strokeWidth(1).color(this.cardBorderTone())
         Row({ space: 12 }) {
           this.SettingsIconText({

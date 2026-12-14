@@ -18,7 +18,7 @@ import (
 )
 
 // In priority order: built-in exceptions, built-in image blocks, then imports.
-// Plain DNS blocks must never turn into HTTP filters, or vice versa.
+// Host rules are checked separately, before image-specific decisions.
 type imagePolicy [3]*urlfilter.NetworkEngine
 
 var activeImages atomic.Pointer[imagePolicy]
@@ -143,7 +143,7 @@ func peekRequestHead(r *bufio.Reader) []byte {
 // Never wait for an upload before reading an early server response. Only walk
 // request bodies already buffered with their headers. Other uploads, upgrades
 // and ambiguous framing keep the raw duplex relay and an unknown byte count.
-func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, report func(*http.Request, bool, time.Time, int64, string)) bool {
+func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, ipv6 bool, report func(*http.Request, bool, time.Time, int64, string)) bool {
 	for {
 		client.SetReadDeadline(time.Now().Add(5 * time.Second))
 		head := peekRequestHead(in)
@@ -156,7 +156,12 @@ func relayPlainHTTP(client, remote net.Conn, in, out *bufio.Reader, report func(
 			return false
 		}
 		start := time.Now()
-		allowRule := ""
+		blocked, allowRule := checkTunnelHost(req.Host, ipv6)
+		if blocked {
+			report(req, true, start, 0, allowRule)
+			io.WriteString(client, imageBlocked)
+			return true
+		}
 		allowed := func(size int64) { report(req, false, start, size, allowRule) }
 		if req.ContentLength < 0 || req.ContentLength > int64(in.Buffered()-len(head)) || len(req.TransferEncoding) != 0 ||
 			req.Header.Get("Upgrade") != "" || req.Header.Get("Expect") != "" {

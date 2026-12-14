@@ -9,12 +9,12 @@
 ![OpenHarmony](https://img.shields.io/badge/OpenHarmony-App-blue)
 ![ArkTS](https://img.shields.io/badge/ArkTS-C%2B%2B%20Bridge-6f42c1)
 ![AdGuardHome](https://img.shields.io/badge/AdGuardHome-v0.107.64-2ea44f)
-![Version](https://img.shields.io/badge/Version-v0.2.1-orange)
+![Version](https://img.shields.io/badge/Version-v0.2.2-orange)
 ![License](https://img.shields.io/badge/License-GPL--3.0--only-red)
 
 `栖云盾` 是一个面向 **HarmonyOS 6.0+** 的本地 DNS 过滤应用：通过**本地 VPN** 或**纯 DNS 代理**接管 DNS 流量，按 **AdGuard 风格规则**拦截广告与跟踪域名，内置**轻量级 / 完整（AdGuardHome）双过滤引擎**。
 
-项目地址：<https://github.com/Tlntin/home-cloud-shield> ｜ 当前版本：**v0.2.1**（[更新日志](#更新日志)）
+项目地址：<https://github.com/Tlntin/home-cloud-shield> ｜ 当前版本：**v0.2.2**（[更新日志](#更新日志)）
 
 ## 目录
 
@@ -95,6 +95,8 @@ https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCod
 
 ## 更新日志
 
+**v0.2.2 修复了全量 VPN 下部分广告请求漏拦的问题。** 即使应用使用缓存的 IP 地址，栖云盾也会用 DNS 规则复查 HTTP 请求和 TLS 握手中可见的域名。无需安装证书。[完整更新日志](./docs/CHANGELOG-0.2.2.md)
+
 **v0.2.1 修复了「最近 HTTP(S) 请求」只统计最近 60 条的问题。** 首页统计上次清理后仍在保留期内的全部请求。点「已拦截」可直接查看拦截记录，还能搜索网址、查看新请求命中的规则。[完整更新日志](./docs/CHANGELOG-0.2.1.md)
 
 **v0.2.0 新增实验性 HTTPS 代理。** 在首页「最近 HTTP(S) 请求」中，可直接拦截或放行指定路径，保留同一域名下的其他功能。轻量引擎新增在线订阅、正则匹配和规则内 DNS 重写。本次更新也改进了 VPN 在切网和隧道重建时的稳定性。详见 [开启步骤与完整更新日志](./docs/CHANGELOG-0.2.0.md)。
@@ -104,7 +106,7 @@ https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCod
 - 导入规则支持逐条可视化编辑、文本编辑和实时预览，注释会单独标记。
 - 平板横屏使用系统居中弹窗，左侧编辑、右侧预览，保存和更新操作位于右上角。
 
-完整变更（中英双语）：[v0.2.1](./docs/CHANGELOG-0.2.1.md) ｜ [v0.2.0](./docs/CHANGELOG-0.2.0.md) ｜ [v0.1.4](./docs/CHANGELOG-0.1.4.md) ｜ [v0.1.3](./docs/CHANGELOG-0.1.3.md) ｜ [v0.1.2](./docs/CHANGELOG-0.1.2.md) ｜ [v0.1.1](./docs/CHANGELOG-0.1.1.md) ｜ [v0.1.0](./docs/CHANGELOG-0.1.0.md) ｜ [v0.0.9](./docs/CHANGELOG-0.0.9.md) ｜ [v0.0.8](./docs/CHANGELOG-0.0.8.md) ｜ [v0.0.7](./docs/CHANGELOG-0.0.7.md) ｜ [v0.0.6](./docs/CHANGELOG-0.0.6.md) ｜ [v0.0.5](./docs/CHANGELOG-0.0.5.md) ｜ [v0.0.4](./docs/CHANGELOG-0.0.4.md) ｜ [v0.0.3 及更早](./docs/CHANGELOG-0.0.3.md)
+完整变更（中英双语）：[v0.2.2](./docs/CHANGELOG-0.2.2.md) ? [v0.2.1](./docs/CHANGELOG-0.2.1.md) ｜ [v0.2.0](./docs/CHANGELOG-0.2.0.md) ｜ [v0.1.4](./docs/CHANGELOG-0.1.4.md) ｜ [v0.1.3](./docs/CHANGELOG-0.1.3.md) ｜ [v0.1.2](./docs/CHANGELOG-0.1.2.md) ｜ [v0.1.1](./docs/CHANGELOG-0.1.1.md) ｜ [v0.1.0](./docs/CHANGELOG-0.1.0.md) ｜ [v0.0.9](./docs/CHANGELOG-0.0.9.md) ｜ [v0.0.8](./docs/CHANGELOG-0.0.8.md) ｜ [v0.0.7](./docs/CHANGELOG-0.0.7.md) ｜ [v0.0.6](./docs/CHANGELOG-0.0.6.md) ｜ [v0.0.5](./docs/CHANGELOG-0.0.5.md) ｜ [v0.0.4](./docs/CHANGELOG-0.0.4.md) ｜ [v0.0.3 及更早](./docs/CHANGELOG-0.0.3.md)
 
 ## 引擎与网络模式
 
@@ -139,6 +141,9 @@ https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCod
 两种引擎共用项目内固定版本的 AdGuard Home DNS 过滤模块。轻量模式继续使用原生转发和缓存，不启动完整服务或管理面板。开启「仅代理」域名白名单时，普通规则和订阅暂停生效。
 
 - 两种内核都会检查上游 DNS 应答中的 CNAME 别名、A 和 AAAA 地址，以及 HTTPS 记录中的 IP 提示。明确放行的原始查询和本地重写跳过二次过滤。此过程不解密 HTTPS。可在「首页 → 最近 DNS 请求」查看响应拦截及命中规则，按需导出排查。
+
+- 开启「全量 VPN（实验）」后，只有「分应用代理 → 仅代理」中勾选的应用会经过隧道。即使应用已缓存 IP，轻量和完整模式也会用当前 DNS 规则复查 TCP 80 上可识别的 HTTP 请求域名和 TCP 443 上可见的 TLS 服务器名称（SNI）。这一步不需要安装证书。没有可见域名的连接、QUIC 和已透传的流量无法用此方式复查。
+- 开启 HTTPS 代理时，代理内的每个请求都会先检查域名。域名被拦截时，单独放行路径不会解除拦截。通过域名检查后，仍会应用图片或路径规则。可在「首页 → 最近 HTTP(S) 请求」查看请求和命中规则。仅通过 TLS 握手拦截的连接没有 HTTP 请求，记录在调试日志中。
 - 支持域名、子域名通配符、正则表达式、hosts、`@@`、`$important`、`$badfilter` 和 `$dnstype` 等 DNS 规则。高级写法可以在「文本编辑」中输入，例如 `||example.org^$dnstype=MX|TXT`。
 - `$dnsrewrite` 可以直接写进规则文件，例如 `||router.example^$dnsrewrite=192.0.2.53`。CNAME 目标通过已有的上游解析。独立的「DNS 重写」设置页仍由完整模式使用。
 - `$client` 匹配本地 DNS 转发地址，不代表应用包名。DNS 查询本身不包含资源类型。

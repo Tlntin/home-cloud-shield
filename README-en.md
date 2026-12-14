@@ -9,12 +9,12 @@
 ![OpenHarmony](https://img.shields.io/badge/OpenHarmony-App-blue)
 ![ArkTS](https://img.shields.io/badge/ArkTS-C%2B%2B%20Bridge-6f42c1)
 ![AdGuardHome](https://img.shields.io/badge/AdGuardHome-v0.107.64-2ea44f)
-![Version](https://img.shields.io/badge/Version-v0.2.1-orange)
+![Version](https://img.shields.io/badge/Version-v0.2.2-orange)
 ![License](https://img.shields.io/badge/License-GPL--3.0--only-red)
 
 `home_cloud_shield` is a local DNS filtering app for **HarmonyOS 6.0+**: it intercepts DNS traffic through a **local VPN** or a **pure DNS proxy**, blocks ad and tracking domains with **AdGuard-style rules**, and ships a **dual filtering engine** (lightweight / full AdGuardHome).
 
-Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **v0.2.1** ([Changelog](#changelog))
+Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **v0.2.2** ([Changelog](#changelog))
 
 ## Table of Contents
 
@@ -95,6 +95,8 @@ Auto-Installer is a free, cross-platform HarmonyOS app deployment and debugging 
 
 ## Changelog
 
+**v0.2.2 fixes missed blocks in Full VPN.** Even when an app uses a cached IP address, both DNS engines now check hostnames visible in HTTP requests and TLS handshakes. This check requires no certificate. [Full changelog](./docs/CHANGELOG-0.2.2.md)
+
 **v0.2.1 fixes the counts in Recent HTTP(S) requests.** Home now counts all retained requests since the last clear. Filter by result, search by URL or rule, and see which rule matched each new request. [Full changelog](./docs/CHANGELOG-0.2.1.md)
 
 **v0.2.0 introduces an experimental HTTPS proxy.** Block or allow a specific path from Recent HTTP(S) requests on Home while keeping other paths on the same domain available. The lightweight engine adds online subscriptions, regular expressions, and DNS rewrites in rule files. VPN connections are more stable during network switches and tunnel restarts. See the [setup instructions and full changelog](./docs/CHANGELOG-0.2.0.md).
@@ -104,7 +106,7 @@ Version **v0.1.4** (2026-11-28) improves custom rule editing and the landscape t
 - Edit imported rules individually or as text, with live previews and labeled comments.
 - On landscape tablets, the system dialog places the editor and live preview side by side, with Save and Update actions in the top right.
 
-Full bilingual changelogs: [v0.2.1](./docs/CHANGELOG-0.2.1.md) | [v0.2.0](./docs/CHANGELOG-0.2.0.md) | [v0.1.4](./docs/CHANGELOG-0.1.4.md) | [v0.1.3](./docs/CHANGELOG-0.1.3.md) | [v0.1.2](./docs/CHANGELOG-0.1.2.md) | [v0.1.1](./docs/CHANGELOG-0.1.1.md) | [v0.1.0](./docs/CHANGELOG-0.1.0.md) | [v0.0.9](./docs/CHANGELOG-0.0.9.md) | [v0.0.8](./docs/CHANGELOG-0.0.8.md) | [v0.0.7](./docs/CHANGELOG-0.0.7.md) | [v0.0.6](./docs/CHANGELOG-0.0.6.md) | [v0.0.5](./docs/CHANGELOG-0.0.5.md) | [v0.0.4](./docs/CHANGELOG-0.0.4.md) | [v0.0.3 and earlier](./docs/CHANGELOG-0.0.3.md)
+Full bilingual changelogs: [v0.2.2](./docs/CHANGELOG-0.2.2.md) | [v0.2.1](./docs/CHANGELOG-0.2.1.md) | [v0.2.0](./docs/CHANGELOG-0.2.0.md) | [v0.1.4](./docs/CHANGELOG-0.1.4.md) | [v0.1.3](./docs/CHANGELOG-0.1.3.md) | [v0.1.2](./docs/CHANGELOG-0.1.2.md) | [v0.1.1](./docs/CHANGELOG-0.1.1.md) | [v0.1.0](./docs/CHANGELOG-0.1.0.md) | [v0.0.9](./docs/CHANGELOG-0.0.9.md) | [v0.0.8](./docs/CHANGELOG-0.0.8.md) | [v0.0.7](./docs/CHANGELOG-0.0.7.md) | [v0.0.6](./docs/CHANGELOG-0.0.6.md) | [v0.0.5](./docs/CHANGELOG-0.0.5.md) | [v0.0.4](./docs/CHANGELOG-0.0.4.md) | [v0.0.3 and earlier](./docs/CHANGELOG-0.0.3.md)
 
 ## Engines and Network Modes
 
@@ -140,6 +142,9 @@ Both engines use the same pinned AdGuard Home DNS filter. Lightweight mode keeps
 
 - Supported DNS syntax includes domains, subdomain wildcards, regular expressions, hosts entries, `@@`, `$important`, `$badfilter` and `$dnstype`. Enter advanced syntax such as `||example.org^$dnstype=MX|TXT` in the text editor.
 - Both engines check CNAME targets, A and AAAA addresses, and IP hints in HTTPS records from upstream DNS answers. Explicit exceptions and local rewrites skip the second check. HTTPS traffic remains encrypted. Open Recent DNS requests on the home screen to inspect or export matches.
+
+- Full VPN routes only the apps selected under Per-app routing → Only. Even when an app uses a cached IP, both DNS engines check recognizable HTTP hosts on TCP port 80 and visible TLS server names (SNI) on TCP port 443 against active DNS rules. No certificate is required for this check. It cannot check QUIC, connections without a visible hostname, or traffic already being forwarded transparently.
+- With HTTPS proxying enabled, the proxy checks the hostname on each request. A path exception cannot override a blocked domain. Image and path rules still apply after the domain check. Open Recent HTTP(S) requests on Home to see matches. Connections blocked during the TLS handshake appear only in the debug log because there is no HTTP request yet.
 - Use `$dnsrewrite` directly in rule files, for example `||router.example^$dnsrewrite=192.0.2.53`. CNAME targets use the configured upstream. The separate DNS rewrite settings page still requires full mode.
 - `$client` matches the local DNS relay address. It cannot identify an app by bundle name. DNS queries do not carry resource types.
 - Both engines support `$image` in imported files for selected apps with the full VPN tunnel enabled and the DNS allowlist off. For plain HTTP/1 GET requests on TCP port 80, the tunnel checks `Sec-Fetch-Dest: image` or, when that header is absent, the response `Content-Type: image/*`. Other requests to the same domain stay eligible for forwarding.

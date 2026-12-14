@@ -2135,6 +2135,9 @@ void ResetStatsLocked(StatsState &state, int fd, const std::string &dnsServerIp,
     state.rulesPath = rulesPath;
     state.queryLogPath = queryLogPath;
     state.activeRules = std::move(rules);
+    if (state.activeRules) {
+        ShieldRulesActivate(state.activeRules->id);
+    }
     state.dnsCacheTtlSeconds = dnsCacheTtlSeconds;
     state.blockAaaa = blockAaaa;
     state.dnsResponseCache.clear();
@@ -2733,6 +2736,7 @@ std::string ReloadDnsRules(const std::string &rulesPath)
             return "rule snapshot is no longer active";
         }
         g_state.activeRules.swap(fresh);
+        ShieldRulesActivate(g_state.activeRules->id);
         // The cache now includes decisions on aliases and returned addresses.
         // Old in-flight snapshots also fail the identity check on insertion.
         g_state.dnsResponseCache.clear();
@@ -2784,6 +2788,7 @@ std::string GetStatsJson()
         << "\"allowedQueries\":" << g_state.allowedQueries << ','
         << "\"blockedQueries\":" << g_state.blockedQueries << ','
         << "\"loggedQueries\":" << g_state.loggedQueries << ','
+        << "\"loadedSubscriptions\":" << ShieldLoadedSubscriptions() << ','
             << "\"dnsCacheHits\":" << g_state.dnsCacheHits << ','
             << "\"dnsCacheMisses\":" << g_state.dnsCacheMisses << ','
         << "\"lastQueryDomain\":\"" << EscapeJson(g_state.lastQueryDomain) << "\"," 

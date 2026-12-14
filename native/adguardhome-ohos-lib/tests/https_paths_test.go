@@ -166,6 +166,8 @@ func TestHTTPSPaths(t *testing.T) {
 		{"http1", host + "\n" + host + "/api/ads", "/api/feed?secret=123", false, mitmRoots, originRoots, 200, "HTTP/1.1", "GET test.example/api/feed", "", host},
 		{"upload", host, "/upload", true, mitmRoots, originRoots, 200, "HTTP/2.0", "POST test.example/upload", "", host},
 		{"http2", host, "/api/feed?secret=123", true, mitmRoots, originRoots, 200, "HTTP/2.0", "GET test.example/api/feed", "", host},
+		{"dns_block", host, "/api/feed?secret=123", true, mitmRoots, originRoots, 403, "HTTP/2.0", "GET test.example/api/feed", "", host},
+		{"no_proxy", host, "/api/feed?secret=123", true, originRoots, originRoots, 200, "HTTP/2.0", "", "", host},
 		{"blocked", host + "/api/ads", "/api/ads?secret=123", true, mitmRoots, originRoots, 403, "HTTP/2.0", "GET test.example/api/ads", "", host},
 		{"bypass", otherHost, "/api/ads?secret=123", true, originRoots, originRoots, 200, "HTTP/2.0", "", "! hcs:custom\n|https://test.example/api/ads|", host},
 		{"untrusted_origin", host, "/api/feed?secret=123", true, mitmRoots, x509.NewCertPool(), 502, "HTTP/2.0", "GET test.example/api/feed", "", host},
@@ -192,6 +194,12 @@ func TestHTTPSPaths(t *testing.T) {
 			}
 			policy.ca, policy.roots, policy.slots = mitmCA, tc.upstream, make(chan struct{}, 1)
 			tunnel := &appTunnel{ctx: ctx, logPath: logPath, https: policy}
+			if tc.name == "dns_block" {
+				useTunnelDNS(t, "", "||test.example^", true)
+			} else if tc.name == "no_proxy" {
+				tunnel.https = nil
+				useTunnelDNS(t, "", "||other.example^", false)
+			}
 			previousRules := activeHTTPSURLRules.Swap(compileHTTPSURLRules(tc.urlRules))
 			defer activeHTTPSURLRules.Store(previousRules)
 			done := make(chan struct{})
@@ -253,7 +261,9 @@ func TestHTTPSPaths(t *testing.T) {
 				}
 				tc.log += fmt.Sprintf("\t%d\t%s\n", uploaded+len(body), rule)
 			} else if tc.status == 403 {
-				if tc.name == "profile_block" {
+				if tc.name == "dns_block" {
+					tc.log += "\t0\t||test.example^\n"
+				} else if tc.name == "profile_block" {
 					tc.log += "\t0\t|https://test.example/api/ads|\n"
 				} else {
 					tc.log += "\t0\ttest.example/api/ads\n"
@@ -273,6 +283,17 @@ func TestHTTPSPaths(t *testing.T) {
 			if tc.name == "http2" {
 				// Only one client connection is accepted. Edits must affect the next
 				// stream and must not change the rule recorded for the first stream.
+				f := useTunnelDNS(t, "", "||test.example^", false)
+				next, err := client.Get(url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				io.Copy(io.Discard, next.Body)
+				next.Body.Close()
+				if next.StatusCode != http.StatusForbidden {
+					t.Fatal("existing HTTP/2 connection ignored new domain block")
+				}
+				f.DetachTunnel()
 				for _, allow := range []bool{false, true} {
 					rule, action, status := "|https://test.example/api/feed|", "blocked", 403
 					if allow {

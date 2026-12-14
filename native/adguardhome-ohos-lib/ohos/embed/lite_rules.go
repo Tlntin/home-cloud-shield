@@ -72,10 +72,22 @@ func ShieldRulesOpen(path *C.char, allowlist C.int, errText **C.char) C.uintptr_
 	return C.uintptr_t(cgo.NewHandle(f))
 }
 
+//export ShieldRulesActivate
+func ShieldRulesActivate(id C.uintptr_t) {
+	cgo.Handle(id).Value().(*filtering.DNSFilter).AttachTunnel(false)
+}
+
+//export ShieldLoadedSubscriptions
+func ShieldLoadedSubscriptions() C.int {
+	return C.int(filtering.TunnelSubscriptions())
+}
+
 //export ShieldRulesClose
 func ShieldRulesClose(id C.uintptr_t) {
 	h := cgo.Handle(id)
-	h.Value().(*filtering.DNSFilter).Close()
+	f := h.Value().(*filtering.DNSFilter)
+	f.DetachTunnel()
+	f.Close()
 	h.Delete()
 }
 

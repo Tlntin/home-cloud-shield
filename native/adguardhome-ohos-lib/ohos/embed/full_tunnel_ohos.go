@@ -23,6 +23,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
 )
 
 const tunnelMaxRules = 256
@@ -434,7 +436,7 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 	}
 	if dst.Port() == 80 {
 		in, out := bufio.NewReaderSize(client, 32768), bufio.NewReaderSize(remote, 32768)
-		if relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64, rule string) {
+		if relayPlainHTTP(client, remote, in, out, dst.Addr().Is6(), func(req *http.Request, blocked bool, start time.Time, size int64, rule string) {
 			t.recordPlainHTTP(req, dst, blocked, start, size, rule)
 		}) {
 			return
@@ -444,6 +446,16 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// With inspection off, keep the reverse stream live even for
+		// server-first protocols using port 443.
+		if dst.Port() == 443 && t.https == nil {
+			reader, blocked := t.relayHTTPS(client, remote, dst)
+			if blocked {
+				remote.Close()
+				return
+			}
+			fromClient = reader
+		}
 		if _, err := io.Copy(remote, fromClient); err != nil {
 			remote.Close()
 		} else {
@@ -456,6 +468,21 @@ func (t *appTunnel) relayTCP(client, remote *net.TCPConn, dst netip.AddrPort) {
 		client.CloseWrite()
 	}
 	<-done
+}
+
+func checkTunnelHost(authority string, ipv6 bool) (bool, string) {
+	if strings.Contains(authority, ":") {
+		host, port, err := net.SplitHostPort(authority)
+		if err != nil || port == "" || strings.Trim(port, "0123456789") != "" {
+			return false, ""
+		}
+		authority = host
+	}
+	host := strings.ToLower(strings.TrimSuffix(authority, "."))
+	if !validHTTPSHost(host) {
+		return false, ""
+	}
+	return filtering.TunnelHost(host, ipv6)
 }
 
 // A dash in the rule column denotes a default decision. Older logs have no such column.

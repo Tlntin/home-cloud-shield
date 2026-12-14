@@ -376,6 +376,9 @@ func (c *httpsHelloConn) Read(buf []byte) (int, error) {
 	}
 	n, err := c.Conn.Read(buf[:min(len(buf), remaining)])
 	c.seen.Write(buf[:n])
+	if c.seen.Len() > 0 && c.seen.Bytes()[0] != 22 { // Not a TLS handshake record.
+		return 0, httpsPassthrough
+	}
 	return n, err
 }
 
@@ -393,6 +396,9 @@ func (t *appTunnel) relayHTTPS(client, remote net.Conn, dst netip.AddrPort) (io.
 	config := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
 	config.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
 		host = strings.ToLower(info.ServerName)
+		if t.https == nil {
+			return nil, httpsPassthrough
+		}
 		paths = t.https.rules[host]
 		if paths == nil && (!t.https.allHosts || !validHTTPSHost(host)) {
 			return nil, httpsPassthrough
@@ -419,10 +425,20 @@ func (t *appTunnel) relayHTTPS(client, remote net.Conn, dst netip.AddrPort) (io.
 		return selected, nil
 	}
 	secure := tls.Server(hello, config)
-	client.SetDeadline(time.Now().Add(4 * time.Second))
+	client.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if t.https != nil {
+		client.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	}
 	err := secure.HandshakeContext(t.ctx)
 	client.SetDeadline(time.Time{})
 	if hello.pending {
+		// No decryption. Only the visible TLS server name is available.
+		if validHTTPSHost(host) {
+			if blocked, rule := checkTunnelHost(host, dst.Addr().Is6()); blocked {
+				t.record("TLS", "blocked", dst, "SNI "+host+" "+strings.Join(strings.Fields(rule), " "))
+				return client, true
+			}
+		}
 		return io.MultiReader(&hello.seen, client), false
 	}
 	defer func() { <-t.https.slots }()
@@ -494,10 +510,17 @@ func (t *appTunnel) serveHTTPS(client *tls.Conn, origin net.Conn, dst netip.Addr
 			http.Error(w, "Unsupported HTTPS request", http.StatusNotImplemented)
 			return
 		}
-		blocked, rule := activeHTTPSURLRules.Load().decision(host+path, paths[path])
+		blocked, rule := checkTunnelHost(host, dst.Addr().Is6())
+		if !blocked {
+			if pathBlocked, pathRule := activeHTTPSURLRules.Load().decision(host+path, paths[path]); pathRule != "" {
+				blocked, rule = pathBlocked, pathRule
+			}
+		}
 		if blocked {
-			t.record("HTTPS", "blocked", dst, req.Method+" "+host+path+activityFields(0, rule))
-			http.Error(w, "Blocked by HTTPS path rule", http.StatusForbidden)
+			if len(path) <= 2048 {
+				t.record("HTTPS", "blocked", dst, req.Method+" "+host+path+activityFields(0, rule))
+			}
+			http.Error(w, "Blocked by filtering rule", http.StatusForbidden)
 			return
 		}
 		if len(path) > 2048 {

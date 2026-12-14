@@ -61,7 +61,9 @@ func TestImageRelay(t *testing.T) {
 	const fetch = get + "Sec-Fetch-Dest: image\r\n" + end
 	const plain = get + end
 	const other = "GET /asset.jpg HTTP/1.1\r\nHost: b.test\r\n\r\n"
-	p, err := compileImages("||a.test^$image\n@@||b.test^$image")
+	const ad = "GET /v1/iflyad/deliverysystem/direct/1796803919616.jpg HTTP/1.1\r\nHost: ggc.miguvideo.com\r\n\r\n"
+	const cover = "GET /cover.jpg HTTP/1.1\r\nHost: ggc.miguvideo.com\r\n\r\n"
+	p, err := compileImages("||a.test^$image\n@@||b.test^$image\n||ggc.miguvideo.com/v1/iflyad/$image")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +71,8 @@ func TestImageRelay(t *testing.T) {
 	defer activeImages.Store(nil)
 	for _, tt := range []struct{ name, request, response, want, forwarded string }{
 		{"explicit", fetch, "", imageBlocked, ""},
+		{"migu ad", ad, img, imageBlocked, ad},
+		{"migu cover", cover, img, img, cover},
 		{"mime", plain, img, imageBlocked, plain},
 		{"interface", plain, json, json, plain},
 		{"other host", other, img, img, other},
@@ -83,7 +87,7 @@ func TestImageRelay(t *testing.T) {
 			in := bufio.NewReaderSize(strings.NewReader(tt.request), 32768)
 			out := bufio.NewReaderSize(strings.NewReader(tt.response), 32768)
 			var decision string
-			if !relayPlainHTTP(client, remote, in, out, func(_ *http.Request, _ bool, _ time.Time, _ int64, rule string) {
+			if !relayPlainHTTP(client, remote, in, out, false, func(_ *http.Request, _ bool, _ time.Time, _ int64, rule string) {
 				decision = rule
 			}) {
 				io.Copy(remote, in)
@@ -93,7 +97,9 @@ func TestImageRelay(t *testing.T) {
 				t.Fatalf("unexpected response %.100q or request %.100q", client.String(), remote.String())
 			}
 			want := ""
-			if strings.HasSuffix(tt.want, imageBlocked) {
+			if tt.request == ad {
+				want = "||ggc.miguvideo.com/v1/iflyad/$image"
+			} else if strings.HasSuffix(tt.want, imageBlocked) {
 				want = "||a.test^$image"
 			} else if tt.request == other {
 				want = "@@||b.test^$image"
@@ -124,7 +130,7 @@ func TestImageFragmentsAndReload(t *testing.T) {
 	}
 	done := make(chan bool, 1)
 	go func() {
-		done <- relayPlainHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote), func(*http.Request, bool, time.Time, int64, string) {})
+		done <- relayPlainHTTP(client, remote, bufio.NewReader(client), bufio.NewReader(remote), false, func(*http.Request, bool, time.Time, int64, string) {})
 	}()
 	const get = "GET /asset HTTP/1.1\r\nHost: a.test\r\n\r\n"
 	const reply = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\npic"
@@ -187,7 +193,7 @@ func TestPlainHTTPActivity(t *testing.T) {
 			in := bufio.NewReader(strings.NewReader(tc.request))
 			out := bufio.NewReader(strings.NewReader(tc.response))
 			dst := netip.MustParseAddrPort("192.0.2.1:80")
-			if !relayPlainHTTP(client, remote, in, out, func(req *http.Request, blocked bool, start time.Time, size int64, rule string) {
+			if !relayPlainHTTP(client, remote, in, out, false, func(req *http.Request, blocked bool, start time.Time, size int64, rule string) {
 				tunnel.recordPlainHTTP(req, dst, blocked, start, size, rule)
 			}) {
 				io.Copy(remote, in)
