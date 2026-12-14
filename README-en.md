@@ -55,19 +55,20 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 
 | Version | Invitation link | Test ends (Beijing time) |
 | --- | --- | --- |
-| v0.2.2 (latest) | [Join the v0.2.2 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899&invitationCode=56zMSsvLM0t) | March 14, 2027 at 18:40 |
+| v0.2.3 (latest) | [Join the v0.2.3 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44&invitationCode=56zMSsvLM0t) | March 14, 2027 at 22:15 |
+| v0.2.2 | [Join the v0.2.2 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899&invitationCode=56zMSsvLM0t) | March 14, 2027 at 18:40 |
 | v0.2.1 | [Join the v0.2.1 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb&invitationCode=56zMSsvLM0t) | March 14, 2027 at 14:00 |
 
-If the **latest version** shows **“Task has ended” (任务已结束)** or **“Task has not started” (任务未开始)**, it is still under review. Please wait for approval.
+If the **latest version** shows **“Task has ended” (任务已结束)** or **“Task has not started” (任务未开始)**, the test may be awaiting approval or its scheduled start. Try again later or use the previous version.
 
-Both versions use the same invitation code. It is valid for **30 days** and expires on **January 13, 2027 at 15:50** Beijing time. If it expires, please [open an issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=Expired%20invitation%20code) to request a new code.
+All three versions use the same invitation code. It is valid for **30 days** and expires on **January 13, 2027 at 15:50** Beijing time. If it expires, please [open an issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=Expired%20invitation%20code) to request a new code.
 
 <details>
 <summary>Show the invitation code and how to build a link</summary>
 
-Both links include the invitation code `56zMSsvLM0t`. If prompted, enter this code.
+All three links include the invitation code `56zMSsvLM0t`. If prompted, enter this code.
 
-To build a link manually, append `&invitationCode=56zMSsvLM0t` to the [v0.2.2 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899) or the [v0.2.1 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb).
+To build a link manually, append `&invitationCode=56zMSsvLM0t` to the [v0.2.3 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44), the [v0.2.2 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899), or the [v0.2.1 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb).
 
 ```text
 https://appgallery.huawei.com/link/invite-test-wap?taskId=TASK_ID&invitationCode=INVITATION_CODE

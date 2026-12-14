@@ -55,19 +55,20 @@
 
 | 版本 | 邀请测试链接 | 测试结束时间（北京时间） |
 | --- | --- | --- |
-| v0.2.2（最新版） | [加入 v0.2.2 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899&invitationCode=56zMSsvLM0t) | 2027 年 3 月 14 日 18:40 |
+| v0.2.3（最新版） | [加入 v0.2.3 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44&invitationCode=56zMSsvLM0t) | 2027 年 3 月 14 日 22:15 |
+| v0.2.2 | [加入 v0.2.2 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899&invitationCode=56zMSsvLM0t) | 2027 年 3 月 14 日 18:40 |
 | v0.2.1 | [加入 v0.2.1 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb&invitationCode=56zMSsvLM0t) | 2027 年 3 月 14 日 14:00 |
 
-如果打开**最新版**链接时显示 **「任务已结束」或「任务未开始」**，说明最新版仍在审核中，请耐心等待。
+如果打开**最新版**链接时显示 **「任务已结束」或「任务未开始」**，可能仍在审核中或尚未到开始时间。请稍后再试，也可以先使用上一版。
 
-两个版本共用同一个邀请码，有效期为 **30 天**，将于 **2027 年 1 月 13 日 15:50**（北京时间）到期。如果已过期，请[提交 Issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=%E9%82%80%E8%AF%B7%E7%A0%81%E5%B7%B2%E8%BF%87%E6%9C%9F) 提醒我们更新邀请码。
+以上版本共用同一个邀请码，有效期为 **30 天**，将于 **2027 年 1 月 13 日 15:50**（北京时间）到期。如果已过期，请[提交 Issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=%E9%82%80%E8%AF%B7%E7%A0%81%E5%B7%B2%E8%BF%87%E6%9C%9F) 提醒我们更新邀请码。
 
 <details>
 <summary>查看邀请码和链接拼接方式</summary>
 
 上方链接已包含邀请码 `56zMSsvLM0t`。如果页面提示输入邀请码，请复制此码。
 
-手动拼接时，在 [v0.2.2 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899) 或 [v0.2.1 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb)末尾加上 `&invitationCode=56zMSsvLM0t`。
+手动拼接时，在 [v0.2.3 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44)、[v0.2.2 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899) 或 [v0.2.1 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb)末尾加上 `&invitationCode=56zMSsvLM0t`。
 
 ```text
 https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCode=邀请码
