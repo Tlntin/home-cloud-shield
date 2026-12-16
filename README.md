@@ -56,6 +56,8 @@
 
 栖云盾后续版本统一使用同一个 AppTest 邀请链接。请在鸿蒙设备上打开 <https://appgallery.huawei.com/apptest/AVjb9ObxjuW>，按页面提示加入测试。
 
+> 如果打开 AppTest 后看不到最新版本，说明新版仍在审核中，请耐心等待。
+
 如果还没安装 AppTest，请先在应用市场安装，再重新打开上面的链接。新版栖云盾也提供「我的 → 加入邀请测试」入口。
 
 遇到问题或有功能建议，欢迎到 [GitHub Issues](https://github.com/Tlntin/home-cloud-shield/issues) 查看或提交反馈。
@@ -88,6 +90,8 @@
 ## 更新日志
 
 [通过 AppTest 加入新版邀请测试](https://appgallery.huawei.com/apptest/AVjb9ObxjuW)
+
+> 如果打开 AppTest 后看不到最新版本，说明新版仍在审核中，请耐心等待。
 
 **v0.2.5 修复首页统计显示为零的问题。** 最近 HTTP(S) 和 DNS 请求的放行数、拦截数和流量会随数据加载自动更新。防护设置中的「过滤引擎」也已与其他选项对齐。[完整更新日志](./docs/CHANGELOG-0.2.5.md)
 

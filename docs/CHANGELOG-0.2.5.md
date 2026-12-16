@@ -4,6 +4,10 @@
 
 [通过 AppTest 加入邀请测试 / Join the invitation test via AppTest](https://appgallery.huawei.com/apptest/AVjb9ObxjuW)
 
+> 如果打开 AppTest 后看不到最新版本，说明新版仍在审核中，请耐心等待。
+>
+> If the latest version isn’t visible in AppTest yet, it’s still under review. Please check back later.
+
 ### 中文
 
 - 修复首页「最近 HTTP(S) 请求」和「最近 DNS 请求」已有记录时，已放行、已拦截和流量仍显示为零的问题。现在数据加载后会自动更新。

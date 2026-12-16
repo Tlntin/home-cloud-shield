@@ -56,6 +56,8 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 
 Future test builds of Home Cloud Shield will use the same AppTest link. Open <https://appgallery.huawei.com/apptest/AVjb9ObxjuW> on your HarmonyOS device and follow the prompts to join.
 
+> If the latest version isn’t visible in AppTest yet, it’s still under review. Please check back later.
+
 If you don't have AppTest, install it from AppGallery and open the link again. In newer builds, you can also tap **Me → Join beta**.
 
 Visit [GitHub Issues](https://github.com/Tlntin/home-cloud-shield/issues) to browse reports, report a bug or suggest a feature.
@@ -88,6 +90,8 @@ Auto-Installer is a free, cross-platform HarmonyOS app deployment and debugging 
 ## Changelog
 
 [Join the invitation test via AppTest](https://appgallery.huawei.com/apptest/AVjb9ObxjuW)
+
+> If the latest version isn’t visible in AppTest yet, it’s still under review. Please check back later.
 
 **v0.2.5 fixes zero counts on Home.** Allowed and blocked counts and traffic now update as HTTP(S) and DNS records load. The Filtering engine row now lines up with the other options in Protection. [Full changelog](./docs/CHANGELOG-0.2.5.md)
 
