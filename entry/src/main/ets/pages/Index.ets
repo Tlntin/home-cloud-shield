@@ -1,3 +1,9 @@
+import { advancedResolver, DEFAULT_RESOLVER, dnsCards, DnsServer, moveResolverUp, plainResolver,
+  effectiveResolvers, resolverList, selectedResolvers, probeBootstrap, probeTargets, rankResolvers,
+  ResolverLatency } from '../data/DnsServers';
+import { probeResolver } from '../data/DnsProbe';
+import { ConfigRedirect, DnsRewriteRule, mergeDnsRewrites } from '../data/DnsRewrites';
+import { observePageWindow } from '../components/PageWindow';
 import { AbilityConstant, common, ConfigurationConstant, wantAgent, Want, WantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
@@ -36,7 +42,7 @@ import { formatRuleEditTemplate, formatVisualDnsRule, normalizeDomainPattern, no
   VisualDnsRule } from '../data/DnsRuleComposer';
 import { aghSubscriptionId, seedAghSubscriptionCache, subscriptionCacheName } from '../data/SubscriptionCache';
 import { blurTitleBar } from '../components/BlurTitleBar';
-import { DEFAULT_SHIELD_PALETTE, paletteAlpha, SHIELD_PALETTES, ShieldColors, ShieldPalette,
+import { DEFAULT_SHIELD_PALETTE, mix as mixTone, paletteAlpha, SHIELD_PALETTES, ShieldColors, ShieldPalette,
   shieldPalette } from '../theme/ShieldPalette';
 import {
   APP_SPLIT_MAX_BUNDLES, APP_TUNNEL_LOG_FILE, APP_TUNNEL_RULES_MAX_LENGTH, HTTPS_ALL_HOSTS, httpsSystemRootsPath,
@@ -139,6 +145,13 @@ const NOTIFICATION_REFRESH_MAX_SECONDS = 5;
 // DATA_TRANSFER keep-alive progress refresh. The system cancels the task if the
 // progress isn't updated for 10 minutes; once a minute leaves ample margin.
 const DATA_TRANSFER_PROGRESS_INTERVAL_MS = 60000;
+const ME_ACTION_APPTEST = 'appTest';
+const ME_ACTION_FEEDBACK = 'feedback';
+const PROJECT_URL = 'https://github.com/Tlntin/home-cloud-shield';
+const APPTEST_INVITE_CODE = 'AVjb9ObxjuW';
+const APPTEST_INVITE_URL = `https://appgallery.huawei.com/apptest/${APPTEST_INVITE_CODE}`;
+const APPTEST_DEEP_LINK = `apptest://appgallery.huawei.com/apptest?inviteCode=${APPTEST_INVITE_CODE}`;
+const APPTEST_STORE_URI = 'store://appgallery.huawei.com/app/detail?id=com.huawei.hmsapp.apptest';
 // Sub page names on the "Me" tab's navigation stack.
 const ME_PAGE_PROTECTION = 'protection';
 const ME_PAGE_PREFERENCES = 'preferences';
@@ -166,7 +179,7 @@ const WANT_RULES_FILE_PATH = 'rulesFilePath';
 const WANT_QUERY_LOG_FILE_PATH = 'queryLogFilePath';
 const WANT_DEBUG_LOG_FILE_PATH = 'debugLogFilePath';
 const WANT_UPSTREAM_DNS_FILE_PATH = 'upstreamDnsFilePath';
-const DEFAULT_UPSTREAM_DNS_IP = '119.29.29.29';
+const DEFAULT_UPSTREAM_DNS_IP = DEFAULT_RESOLVER;
 // Sentinel first line of upstream.txt that turns on auto upstream (follow the
 // system/router DNS). Must match UPSTREAM_AUTO_MARKER in MyVpnExtAbility.
 const UPSTREAM_AUTO_MARKER = '__AUTO__';
@@ -774,24 +787,11 @@ interface UrlFetchResult {
   error: string;
 }
 
-// An upstream-DNS quick-fill chip. Encrypted (DoH/DoT) presets only work on the
-// full AdGuardHome engine, so their chips are disabled on the lightweight engine.
-interface UpstreamPreset {
-  label: string;
-  value: string;
-}
-
 // Lightweight view of the native getStats() JSON. In the main app process this
 // reflects only the in-process DNS-proxy server (AdGuardHome); the VPN modes run
 // AdGuardHome in the extension process, so their state is not visible here.
 interface AghProxyStats {
   running: boolean;
-}
-
-// A full-mode DNS rewrite: resolve `domain` to `answer` (IP, host, or A/AAAA).
-interface DnsRewriteRule {
-  domain: string;
-  answer: string;
 }
 
 // Full-mode AdGuardHome advanced DNS settings.
@@ -825,7 +825,6 @@ interface MeLinkParam {
   name: string;
   icon: Resource;
   description?: string;
-  tile?: boolean;
 }
 
 const CONFIG_GRID: GridRowOptions = {
@@ -875,6 +874,8 @@ interface PersistState {
   blockAaaa?: boolean;
   blockIpv6Connections?: boolean;
   upstreamDnsIp?: string;
+  savedResolvers?: string[];
+  probeOnNetworkChange?: boolean;
   upstreamAutoEnabled?: boolean;
   logRetentionDays?: number;
   logMaxSizeMb?: number;
@@ -898,7 +899,6 @@ interface PersistState {
   appTunnelRules?: string;
   httpsPathsEnabled?: boolean;
   httpsPaths?: string;
-  currentTab: number;
 }
 
 // Mirror of NotifyConfig in MyVpnExtAbility — the on-disk shape of notify.json.
@@ -938,12 +938,6 @@ interface ConfigSource {
 
 interface ConfigHostRule {
   host: string;
-  enabled: boolean;
-}
-
-interface ConfigRedirect {
-  host: string;
-  redirect: string;
   enabled: boolean;
 }
 
@@ -1067,6 +1061,7 @@ function defaultQuerySummary(): QuerySummary {
 @Entry
 @Component
 struct Index {
+  // Navigation is session-only. A fresh UI always starts on Home.
   @State currentTab: number = 0;
   @State busy: boolean = false;
   @State stopping: boolean = false;
@@ -1077,6 +1072,7 @@ struct Index {
   @State keepAliveEnabled: boolean = false;
   @State audioKeepAliveEnabled: boolean = true;
   @State locationKeepAliveEnabled: boolean = false;
+  @State private requestingLocationPermission: boolean = false;
   @State dataTransferKeepAliveEnabled: boolean = false;
   @State appSplitMode: AppSplitMode = 'off';
   @State appSplitList: AppSplitEntry[] = [];
@@ -1176,7 +1172,8 @@ struct Index {
   @State ruleEditorDisabledCount: number = 0;
   @State ruleEditorTotal: number = 0;
   @State ruleSearch: string = '';
-  @State ruleSaveFailures: number = 0;
+  // Rebuild keyed rows when a failed edit restores the old value in the same frame.
+  @State listSaveFailures: number = 0;
   private ruleEditorLines: RuleEditorLineSource = new RuleEditorLineSource();
   private ruleEditorScroller: Scroller = new Scroller();
   @State editingRuleLineIndex: number = -1;
@@ -1205,6 +1202,18 @@ struct Index {
   @State private blockAaaa: boolean = false;
   @State private blockIpv6Connections: boolean = false;
   @State upstreamDnsInput: string = '';
+  @State private savedResolvers: string[] = [];
+  @State private resolverDisplayOrder: string[] = [];
+  @State private probeOnNetworkChange: boolean = false;
+  @State private probeBatch: number = 0;
+  @State private probeResults: ResolverLatency[] = [];
+  private probePanelVisible: boolean = false;
+  private probeQueued: boolean = false;
+  private probeNetwork: number = -1;
+  private probeInput: string = '';
+  @State private resolverDraft: string = '';
+  @State private resolverError: string = '';
+  @State private editingResolvers: boolean = false;
   // Auto upstream: follow the system/router-provided DNS (default off). The
   // manual list above stays editable and serves as the fallback.
   @State upstreamAutoEnabled: boolean = false;
@@ -1313,7 +1322,7 @@ struct Index {
   private dnsProxyDesiredRunning: boolean = false;
   private autoRestartAttempts: number = 0;
   private lastAutoRestartAt: number = 0;
-  private autoRestarting: boolean = false;
+  @State private autoRestarting: boolean = false;
   private autoRestartGaveUp: boolean = false;
   // When the last start request was issued (manual, auto-start, or watchdog);
   // drives the START_SETTLE_GRACE_MS hold-off.
@@ -1321,9 +1330,6 @@ struct Index {
   @State private vpnStartTimedOut: boolean = false;
   private pendingVpnStart: Promise<void> | undefined;
   private fullEngineRestartPending: boolean = false;
-  // True while the auto-start permission probe briefly starts/stops the VPN, so
-  // the watchdog does not adopt that transient run and restart it afterwards.
-  private probingVpnPermission: boolean = false;
   // When this UI process started; used to reject "ghost running" status files
   // left behind by a killed session (see isStaleRunningSnapshot).
   private readonly appLaunchMs: number = Date.now();
@@ -1333,6 +1339,7 @@ struct Index {
   private lastStatusIssueStamp: string = '-';
   private lastUiWatchTouchMs: number = 0;
   private notifyConfigFilePath: string = '';
+  private notifyConfigRetryAt: number = 0;
   private notifyCountsFilePath: string = '';
   private appSplitFilePath: string = '';
   private lastAppSplitFileContent: string = '';
@@ -1350,10 +1357,11 @@ struct Index {
   // passed the extension may legitimately still be on its slow idle heartbeat.
   private uiWatchSinceMs: number = Date.now();
   private pageVisible: boolean = true;
+  private pendingLinkNotice?: () => void;
   // True while a "running" snapshot stamped before launch is awaiting its first
   // post-launch write (live extension) or the grace timeout (dead leftover).
   // Auto-start and the watchdog hold off while this is set.
-  private launchStatusPending: boolean = false;
+  @State private launchStatusPending: boolean = false;
   // Locale-specific resource manager so t() reflects the in-app language choice
   // immediately, without waiting for an app restart.
   private overrideResManager?: resourceManager.ResourceManager;
@@ -1393,11 +1401,10 @@ struct Index {
   private avPlayer?: media.AVPlayer;
   private audioSessionManager?: audio.AudioSessionManager;
   private locationListening: boolean = false;
-  private mainWindow?: window.Window;
-  private hasBoundWindowAvoidAreaListeners: boolean = false;
+  private releaseWindow?: () => void;
   private suppressRuntimeArtifacts: boolean = false;
   private promptAction?: PromptAction;
-  private autoStartAttempted: boolean = false;
+  private autoStartPending: boolean = false;
   private lastBackPressAt: number = 0;
 
   onBackPress(): boolean {
@@ -1600,10 +1607,14 @@ struct Index {
   }
 
   private applySubscriptionChanges(): void {
-    if (!this.savePersistState(true)) {
+    if (!this.savePersistState()) {
       this.setConfigFeedback(this.t('saveRulesFailed'));
       return;
     }
+    this.reloadSubscriptionRules();
+  }
+
+  private reloadSubscriptionRules(): void {
     if (this.fullModeEnabled) {
       this.restartFullEngineForConfig();
     } else if (this.writeRuntimeRules(this.buildMergedRulesText())) {
@@ -1616,9 +1627,12 @@ struct Index {
   // Rewrites and advanced DNS only apply in full mode and only at
   // filter start. Persist them and, if the full engine is currently running,
   // restart it so the change takes effect now; lightweight mode just persists.
-  private applyFullModeConfigChange(): void {
-    this.savePersistState();
+  private applyFullModeConfigChange(rollback: () => void): boolean {
+    if (!this.savePreference(rollback)) {
+      return false;
+    }
     this.restartFullEngineForConfig();
+    return true;
   }
 
   private restartFullEngineForConfig(): void {
@@ -1710,6 +1724,16 @@ struct Index {
     return out;
   }
 
+  private saveSubscriptionEdit(next: FilterSubscription[]): boolean {
+    const previous = this.filterSubscriptions;
+    this.filterSubscriptions = next;
+    this.subFeedbackText = '';
+    return this.savePreference(() => {
+      this.filterSubscriptions = previous;
+      this.listSaveFailures++;
+    });
+  }
+
   private addFilterSubscription(name: string, url: string): void {
     const u: string = url.trim();
     if (u.length === 0) {
@@ -1726,17 +1750,18 @@ struct Index {
       return;
     }
     const nm: string = name.trim().length > 0 ? name.trim() : u;
-    this.filterSubscriptions = this.filterSubscriptions.concat([{
+    if (!this.saveSubscriptionEdit(this.filterSubscriptions.concat([{
       id: this.nextSubscriptionId(),
       name: nm,
       url: u,
       enabled: true,
       state: 'loading',
-    }]);
+    }]))) {
+      return;
+    }
     this.subAddNameInput = '';
     this.subAddUrlInput = '';
     this.subFeedbackText = this.tri('Added', '已添加', '已新增');
-    this.savePersistState();
     // Download + validate the list now; a failure force-disables it.
     void this.downloadAndCacheSubscription(u, true);
   }
@@ -1750,37 +1775,35 @@ struct Index {
     return this.filterSubscriptions.slice(0, 4);
   }
 
-  private toggleFilterSubscription(id: number, enabled: boolean): void {
-    let targetUrl: string = '';
-    let cached = false;
-    this.filterSubscriptions = this.filterSubscriptions.map((s: FilterSubscription) => {
-      if (s.id === id) {
-        targetUrl = s.url;
-        cached = s.state === 'ok' && this.fileByteSize(this.subCacheFilePath(s.url)) > 0;
-        return { id: s.id, name: s.name, url: s.url, enabled: enabled,
-          state: s.state, lines: s.lines, err: s.err } as FilterSubscription;
-      }
-      return s;
-    });
-    // Re-enabling a previously validated list works offline. Refresh is explicit.
-    if (!enabled || cached) {
-      this.applySubscriptionChanges();
+  // Imports can renumber subscriptions while a menu or confirmation is open.
+  private toggleFilterSubscription(url: string, enabled: boolean): void {
+    const target = this.filterSubscriptions.find((s: FilterSubscription) => s.url === url);
+    if (!target) {
       return;
     }
-    this.savePersistState();
-    if (targetUrl.length > 0) {
-      void this.downloadAndCacheSubscription(targetUrl, true);
+    const cached = target.state === 'ok' && this.fileByteSize(this.subCacheFilePath(target.url)) > 0;
+    const download = enabled && !cached;
+    const next = this.filterSubscriptions.map((s: FilterSubscription): FilterSubscription =>
+      s.url === url ? { id: s.id, name: s.name, url: s.url, enabled: enabled,
+        state: download ? 'loading' : s.state, lines: s.lines, err: s.err } : s);
+    if (!this.saveSubscriptionEdit(next)) {
+      return;
+    }
+    if (download) {
+      void this.downloadAndCacheSubscription(target.url, true);
+    } else {
+      this.reloadSubscriptionRules();
     }
   }
 
-  private removeFilterSubscription(id: number): void {
-    const removed = this.filterSubscriptions.find((s: FilterSubscription) => s.id === id);
-    if (removed) {
-      this.subFetches.delete(removed.url);
+  private removeFilterSubscription(url: string): void {
+    const next = this.filterSubscriptions.filter((s: FilterSubscription) => s.url !== url);
+    if (next.length === this.filterSubscriptions.length || !this.saveSubscriptionEdit(next)) {
+      return;
     }
-    this.filterSubscriptions = this.filterSubscriptions.filter((s: FilterSubscription) => s.id !== id);
+    this.subFetches.delete(url);
     this.subFeedbackText = this.tri('Removed', '已删除', '已刪除');
-    this.applySubscriptionChanges();
+    this.reloadSubscriptionRules();
   }
 
   // ----- Subscription download + local cache -----
@@ -2000,7 +2023,7 @@ struct Index {
         {
           value: this.tri('Delete', '删除', '刪除'),
           action: () => {
-            this.removeFilterSubscription(s.id);
+            this.removeFilterSubscription(s.url);
           }
         }
       ]
@@ -2142,17 +2165,22 @@ struct Index {
       this.rewriteFeedbackText = this.tri('Already added', '该重写已存在', '該重寫已存在');
       return;
     }
-    this.dnsRewrites = this.dnsRewrites.concat([{ domain: d, answer: a }]);
+    const previous = this.dnsRewrites;
+    this.dnsRewrites = previous.concat([{ domain: d, answer: a }]);
+    if (!this.applyFullModeConfigChange(() => { this.dnsRewrites = previous; })) {
+      this.rewriteFeedbackText = '';
+      return;
+    }
     this.rewriteAddDomainInput = '';
     this.rewriteAddAnswerInput = '';
     this.rewriteFeedbackText = this.tri('Added', '已添加', '已新增');
-    this.applyFullModeConfigChange();
   }
 
   private removeDnsRewrite(index: number): void {
-    this.dnsRewrites = this.dnsRewrites.filter((_r: DnsRewriteRule, i: number) => i !== index);
-    this.rewriteFeedbackText = this.tri('Removed', '已删除', '已刪除');
-    this.applyFullModeConfigChange();
+    const previous = this.dnsRewrites;
+    this.dnsRewrites = previous.filter((_r: DnsRewriteRule, i: number) => i !== index);
+    this.rewriteFeedbackText = this.applyFullModeConfigChange(() => { this.dnsRewrites = previous; })
+      ? this.tri('Removed', '已删除', '已刪除') : '';
   }
 
   // ----- Config import/export (AdGuard-compatible JSON) -----
@@ -2376,7 +2404,8 @@ struct Index {
         return;  // duplicate of an existing subscription — silently deduped
       }
       const label: string = typeof s?.label === 'string' && s.label.trim().length > 0 ? s.label.trim() : url;
-      merged.push({ id: nextId, name: label, url: url, enabled: s?.enabled !== false });
+      const enabled = s?.enabled !== false;
+      merged.push({ id: nextId, name: label, url: url, enabled, state: enabled ? 'loading' : undefined });
       nextId += 1;
       added += 1;
     });
@@ -2417,20 +2446,8 @@ struct Index {
   }
 
   private mergeImportedRedirects(redirected: ConfigRedirect[]): number {
-    let added: number = 0;
-    const merged: DnsRewriteRule[] = this.dnsRewrites.slice();
-    redirected.forEach((r: ConfigRedirect) => {
-      if (r?.enabled === false) {
-        return;
-      }
-      const domain: string = typeof r?.host === 'string' ? r.host.trim().toLowerCase() : '';
-      const answer: string = typeof r?.redirect === 'string' ? r.redirect.trim() : '';
-      if (domain.length === 0 || answer.length === 0 || merged.some((x: DnsRewriteRule) => x.domain === domain)) {
-        return;
-      }
-      merged.push({ domain: domain, answer: answer });
-      added += 1;
-    });
+    const merged = mergeDnsRewrites(this.dnsRewrites, redirected);
+    const added = merged.length - this.dnsRewrites.length;
     if (added > 0) {
       this.dnsRewrites = merged;
     }
@@ -2455,14 +2472,12 @@ struct Index {
 
   // Merge imported per-app routing: the mode overrides when present (like the
   // other scalar settings); apps are merged by bundle name, keeping existing
-  // entries as they are. Returns how many apps were added. Mirrors the result
-  // to app_split.json so a running VPN picks it up live.
-  private mergeImportedAppSplit(app: ConfigAppSettings, mirror: boolean = true): number {
+  // entries as they are. Returns how many apps were added.
+  private mergeImportedAppSplit(app: ConfigAppSettings): number {
     let added: number = 0;
-    let changed: boolean = this.applyImportedAppSplitPolicies(app);
+    this.applyImportedAppSplitPolicies(app);
     if (typeof app.appSplitMode === 'string' && normalizeAppSplitMode(app.appSplitMode) !== this.appSplitMode) {
       this.appSplitMode = normalizeAppSplitMode(app.appSplitMode);
-      changed = true;
     }
     if (Array.isArray(app.appSplitApps)) {
       const incoming: AppSplitEntry[] = normalizeAppSplitList(app.appSplitApps)
@@ -2472,17 +2487,12 @@ struct Index {
         const merged: AppSplitEntry[] = normalizeAppSplitList(this.appSplitList.concat(incoming));
         added = merged.length - this.appSplitList.length;
         this.appSplitList = merged;
-        changed = true;
       }
-    }
-    if (changed && mirror) {
-      this.writeAppSplitFile();
     }
     return added;
   }
 
-  private applyImportedAppSplitPolicies(app: ConfigAppSettings): boolean {
-    let changed = false;
+  private applyImportedAppSplitPolicies(app: ConfigAppSettings): void {
     const domains = typeof app.appSplitDnsAllowlist === 'string' ?
       parseAppSplitDnsAllowlist(app.appSplitDnsAllowlist)?.join('\n') : undefined;
     if (app.appSplitDnsAllowlist === undefined || domains !== undefined) {
@@ -2490,12 +2500,10 @@ struct Index {
         this.appSplitDnsAllowlist = domains;
         this.appSplitDnsAllowlistDraft = domains;
         this.appSplitDnsAllowlistError = '';
-        changed = true;
       }
       if (typeof app.appSplitDnsAllowlistEnabled === 'boolean' &&
         app.appSplitDnsAllowlistEnabled !== this.appSplitDnsAllowlistEnabled) {
         this.appSplitDnsAllowlistEnabled = app.appSplitDnsAllowlistEnabled;
-        changed = true;
       }
     }
     const rules = typeof app.appTunnelRules === 'string' ? app.appTunnelRules.trim() : undefined;
@@ -2506,14 +2514,11 @@ struct Index {
         this.appTunnelRules = rules;
         this.appTunnelRulesDraft = rules;
         this.appTunnelRulesError = '';
-        changed = true;
       }
       if (typeof app.appTunnelEnabled === 'boolean' && app.appTunnelEnabled !== this.appTunnelEnabled) {
         this.appTunnelEnabled = app.appTunnelEnabled;
-        changed = true;
       }
     }
-    return changed;
   }
 
   private applyImportedAppSettings(app: ConfigAppSettings): void {
@@ -2544,6 +2549,9 @@ struct Index {
     if (typeof app.aghWebEnabled === 'boolean') {
       this.aghWebEnabled = app.aghWebEnabled;
     }
+    if (app.advancedDns && typeof app.advancedDns === 'object' && !Array.isArray(app.advancedDns)) {
+      this.advancedDns = this.normalizeAdvancedDns(app.advancedDns);
+    }
     if (typeof app.dnsCacheTtlSeconds === 'number' && Number.isFinite(app.dnsCacheTtlSeconds)
       && app.dnsCacheTtlSeconds >= 0) {
       this.dnsCacheTtlSeconds = Math.floor(app.dnsCacheTtlSeconds);
@@ -2558,6 +2566,32 @@ struct Index {
       this.logMaxSizeMb = Math.floor(app.logMaxSizeMb);
       this.logMaxSizeMbInput = `${this.logMaxSizeMb}`;
     }
+  }
+
+  private isConfigBackup(config: ConfigExport): boolean {
+    if (!config || (config.sources !== undefined && !Array.isArray(config.sources)) ||
+      (config.blocked !== undefined && !Array.isArray(config.blocked)) ||
+      (config.allowed !== undefined && !Array.isArray(config.allowed)) ||
+      (config.redirected !== undefined && !Array.isArray(config.redirected))) {
+      return false;
+    }
+    const app = config.app;
+    if (app !== undefined && (!app || typeof app !== 'object' || Array.isArray(app))) {
+      return false;
+    }
+    if (app?.appSplitMode !== undefined && app.appSplitMode !== normalizeAppSplitMode(app.appSplitMode)) {
+      return false;
+    }
+    if (config.sources || config.blocked || config.allowed || config.redirected) {
+      return true;
+    }
+    // An app-only backup must contain a setting that this version exports.
+    if (!app) {
+      return false;
+    }
+    const exported: ConfigAppSettings = this.buildConfigExport(false).app ?? {};
+    const keys = Object.keys(exported);
+    return Object.keys(app).some((key: string) => keys.includes(key));
   }
 
   private async importConfigFile(): Promise<void> {
@@ -2588,55 +2622,61 @@ struct Index {
         return;
       }
 
+      if (!this.isConfigBackup(config)) {
+        this.setConfigFeedback(this.t('configImportInvalid'));
+        return;
+      }
+      // Re-check after the picker returns. A live service must remain reachable
+      // from Home until the user stops it, even if the backup uses another mode.
+      if (!this.canChangeFilterSettings()) {
+        this.setConfigFeedback(this.tri('Wait for filtering to finish starting or stopping, then retry.',
+          '请等待过滤服务启动或停止后重试。', '請等待過濾服務啟動或停止後重試。'));
+        return;
+      }
+      if (typeof config.app?.proxyModeEnabled === 'boolean' &&
+        config.app.proxyModeEnabled !== this.proxyModeEnabled && !this.canSwitchNetworkMode()) {
+        this.setConfigFeedback(this.tri('This backup uses another network mode. Stop filtering before importing.',
+          '备份中的网络模式不同，请先停止过滤再导入。', '備份中的網路模式不同，請先停止過濾再匯入。'));
+        return;
+      }
       this.ensureRuleProfilesInitialized();
-      const fullMode = this.fullModeEnabled;
-      const blockAaaa = this.blockAaaa;
-      const blockIpv6Connections = this.blockIpv6Connections;
+      const previous = this.filterSubscriptions;
       const result: ConfigImportResult =
         { sources: 0, blocked: 0, allowed: 0, redirected: 0, ruleFiles: 0, skippedSources: 0, appSplitApps: 0 };
-      if (Array.isArray(config.sources)) {
-        const sourceResult: SourceMergeResult = this.mergeImportedSources(config.sources);
-        result.sources = sourceResult.added;
-        result.skippedSources = sourceResult.skipped;
+      try {
+        this.commitConfigMerge(() => {
+          if (Array.isArray(config.sources)) {
+            const sourceResult: SourceMergeResult = this.mergeImportedSources(config.sources);
+            result.sources = sourceResult.added;
+            result.skippedSources = sourceResult.skipped;
+          }
+          if (Array.isArray(config.blocked)) {
+            result.blocked =
+              this.mergeHostsIntoProfile(CUSTOM_BLOCK_RULE_PROFILE_ID, this.hostsFromImportRules(config.blocked), false);
+          }
+          if (Array.isArray(config.allowed)) {
+            result.allowed =
+              this.mergeHostsIntoProfile(CUSTOM_ALLOW_RULE_PROFILE_ID, this.hostsFromImportRules(config.allowed), true);
+          }
+          if (Array.isArray(config.redirected)) {
+            result.redirected = this.mergeImportedRedirects(config.redirected);
+          }
+          if (config.app !== undefined && config.app !== null) {
+            this.applyImportedAppSettings(config.app);
+            if (Array.isArray(config.app.ruleProfiles)) {
+              result.ruleFiles = this.mergeImportedRuleProfiles(config.app.ruleProfiles);
+            }
+            result.appSplitApps = this.mergeImportedAppSplit(config.app);
+          }
+          return true;
+        });
+      } catch (err) {
+        this.errorText = this.errorMessage(err);
+        this.setConfigFeedback(this.tri('Could not save the imported settings. Check available storage and retry.',
+          '无法保存导入的配置，请检查存储空间后重试。', '無法儲存匯入的設定，請檢查儲存空間後重試。'));
+        return;
       }
-      if (Array.isArray(config.blocked)) {
-        result.blocked =
-          this.mergeHostsIntoProfile(CUSTOM_BLOCK_RULE_PROFILE_ID, this.hostsFromImportRules(config.blocked), false);
-      }
-      if (Array.isArray(config.allowed)) {
-        result.allowed =
-          this.mergeHostsIntoProfile(CUSTOM_ALLOW_RULE_PROFILE_ID, this.hostsFromImportRules(config.allowed), true);
-      }
-      if (Array.isArray(config.redirected)) {
-        result.redirected = this.mergeImportedRedirects(config.redirected);
-      }
-      if (config.app !== undefined && config.app !== null) {
-        this.applyImportedAppSettings(config.app);
-        if (Array.isArray(config.app.ruleProfiles)) {
-          result.ruleFiles = this.mergeImportedRuleProfiles(config.app.ruleProfiles);
-        }
-        result.appSplitApps = this.mergeImportedAppSplit(config.app);
-      }
-
-      this.syncRuleCountBadges();
-      this.rulesText = this.buildMergedRulesText();
-      this.rulesDirty = true;
-      this.savePersistState();
-      this.errorText = '';
-      // Force fresh array references so the config-page counts (rendered via
-      // memoizing @Builder rows) refresh immediately instead of after the next
-      // unrelated state change.
-      this.filterSubscriptions = this.filterSubscriptions.slice();
-      this.dnsRewrites = this.dnsRewrites.slice();
-      this.ruleProfiles = this.ruleProfiles.slice();
-      this.applyImportedFilterChanges(fullMode, blockAaaa, blockIpv6Connections);
-      // Download + validate the imported subscriptions in the background. Lists that
-      // can't be fetched or aren't rule lists are marked failed and force-disabled,
-      // so "enabled" reflects "downloaded + valid".
-      const importedUrls: string[] = this.filterSubscriptions
-        .filter((s: FilterSubscription) => s.enabled)
-        .map((s: FilterSubscription) => s.url);
-      void this.downloadSubscriptions(importedUrls);
+      const downloading = this.downloadNewSubscriptions(previous);
       let summary: string = this.t('configImportedSummary', result.sources, result.blocked, result.allowed,
         result.redirected, result.ruleFiles);
       if (result.appSplitApps > 0) {
@@ -2645,14 +2685,10 @@ struct Index {
       if (result.skippedSources > 0) {
         summary += this.t('configImportSkipped', result.skippedSources);
       }
-      if (importedUrls.length > 0) {
+      if (downloading > 0) {
         summary += this.tri(' · downloading list contents…', ' · 正在下载订阅内容…', ' · 正在下載訂閱內容…');
       }
-      this.setConfigFeedback(summary);
-      try {
-        this.promptAction?.showToast({ message: summary });
-      } catch (_) {
-      }
+      this.setConfigFeedback(this.activeRunning() && this.rulesDirty ? this.configApplyPendingMessage() : summary);
       this.appendDebugLog(
         `==/vpn_ui/import_config/ sources=${result.sources} blocked=${result.blocked} allowed=${result.allowed} redirected=${result.redirected} ruleFiles=${result.ruleFiles} appSplit=${result.appSplitApps} skipped=${result.skippedSources}`
       );
@@ -2733,6 +2769,46 @@ struct Index {
 
   private applySyncedConfig(config: SyncedConfig): boolean {
     const before = JSON.stringify(this.buildSyncedConfig());
+    const previous = this.filterSubscriptions;
+    const changed = this.commitConfigMerge(() => {
+      this.mergeImportedSources(config.sources);
+      this.mergeImportedRedirects(config.redirected);
+      const app = this.syncedAppSettings(config.app);
+      this.applyImportedAppSettings(app);
+      if (Array.isArray(app.ruleProfiles)) {
+        this.mergeImportedRuleProfiles(app.ruleProfiles);
+      }
+      this.mergeImportedAppSplit(app);
+      this.ruleProfiles = this.ruleProfiles.map((profile: RuleProfile): RuleProfile => {
+        if (profile.id === CUSTOM_BLOCK_RULE_PROFILE_ID) {
+          return this.mergeSyncedCustomRules(profile, config.customBlock);
+        }
+        if (profile.id === CUSTOM_ALLOW_RULE_PROFILE_ID) {
+          return this.mergeSyncedCustomRules(profile, config.customAllow);
+        }
+        return profile;
+      });
+      return before !== JSON.stringify(this.buildSyncedConfig());
+    });
+    if (changed) {
+      this.downloadNewSubscriptions(previous);
+    }
+    return changed;
+  }
+
+  private downloadNewSubscriptions(previous: FilterSubscription[]): number {
+    const previousUrls = new Set<string>(previous.map((source: FilterSubscription) => source.url));
+    const newUrls = this.filterSubscriptions.filter((source: FilterSubscription) => source.enabled &&
+      !previousUrls.has(source.url)).map((source: FilterSubscription) => source.url);
+    if (newUrls.length > 0) {
+      void this.downloadSubscriptions(newUrls);
+    }
+    return newUrls.length;
+  }
+
+  // Both file imports and device sync merge into memory first. Publish the
+  // routing file only after the main settings save, before reloading the engine.
+  private commitConfigMerge(merge: () => boolean): boolean {
     const subscriptions = this.filterSubscriptions;
     const rewrites = this.dnsRewrites;
     const rules = this.ruleProfiles;
@@ -2754,31 +2830,22 @@ struct Index {
     const tunnelEnabled = this.appTunnelEnabled;
     const tunnelRulesDraft = this.appTunnelRulesDraft;
     const tunnelRulesError = this.appTunnelRulesError;
+    const proxyModeEnabled = this.proxyModeEnabled;
+    const dnsProxyPort = this.dnsProxyPort;
+    const aghHttpPort = this.aghHttpPort;
+    const aghWebEnabled = this.aghWebEnabled;
+    const logRetentionDays = this.logRetentionDays;
+    const logRetentionDaysInput = this.logRetentionDaysInput;
+    const logMaxSizeMb = this.logMaxSizeMb;
+    const logMaxSizeMbInput = this.logMaxSizeMbInput;
     let persisted = false;
     try {
-      this.mergeImportedSources(config.sources);
-      this.mergeImportedRedirects(config.redirected);
-      const app = this.syncedAppSettings(config.app);
-      this.applyImportedAppSettings(app);
-      if (Array.isArray(app.ruleProfiles)) {
-        this.mergeImportedRuleProfiles(app.ruleProfiles);
-      }
-      this.mergeImportedAppSplit(app, false);
-      this.ruleProfiles = this.ruleProfiles.map((profile: RuleProfile): RuleProfile => {
-        if (profile.id === CUSTOM_BLOCK_RULE_PROFILE_ID) {
-          return this.mergeSyncedCustomRules(profile, config.customBlock);
-        }
-        if (profile.id === CUSTOM_ALLOW_RULE_PROFILE_ID) {
-          return this.mergeSyncedCustomRules(profile, config.customAllow);
-        }
-        return profile;
-      });
-      if (before === JSON.stringify(this.buildSyncedConfig())) {
+      if (!merge()) {
         return false;
       }
-      persisted = this.savePersistState(true);
+      persisted = this.savePersistState();
       if (!persisted || !this.writeAppSplitFile()) {
-        throw new Error('Could not save synced settings');
+        throw new Error('Could not save merged settings');
       }
     } catch (err) {
       this.filterSubscriptions = subscriptions;
@@ -2802,34 +2869,47 @@ struct Index {
       this.appTunnelEnabled = tunnelEnabled;
       this.appTunnelRulesDraft = tunnelRulesDraft;
       this.appTunnelRulesError = tunnelRulesError;
+      this.proxyModeEnabled = proxyModeEnabled;
+      this.dnsProxyPort = dnsProxyPort;
+      this.aghHttpPort = aghHttpPort;
+      this.aghWebEnabled = aghWebEnabled;
+      this.logRetentionDays = logRetentionDays;
+      this.logRetentionDaysInput = logRetentionDaysInput;
+      this.logMaxSizeMb = logMaxSizeMb;
+      this.logMaxSizeMbInput = logMaxSizeMbInput;
       if (persisted) {
-        this.savePersistState(true);
+        this.savePersistState();
       }
       throw err as Error;
     }
     this.syncRuleCountBadges();
     this.rulesText = this.buildMergedRulesText();
     this.rulesDirty = true;
-    this.applyImportedFilterChanges(fullMode, blockAaaa, blockIpv6Connections);
-    const previousUrls = new Set<string>(subscriptions.map((source: FilterSubscription) => source.url));
-    const newUrls = this.filterSubscriptions.filter((source: FilterSubscription) => source.enabled &&
-      !previousUrls.has(source.url)).map((source: FilterSubscription) => source.url);
-    void this.downloadSubscriptions(newUrls);
+    if (proxyModeEnabled !== this.proxyModeEnabled) {
+      this.resetNetworkModeIntent();
+    }
+    const restart = fullMode !== this.fullModeEnabled || blockAaaa !== this.blockAaaa ||
+      blockIpv6Connections !== this.blockIpv6Connections || cacheTtl !== this.dnsCacheTtlSeconds ||
+      (this.proxyModeEnabled && (dnsProxyPort !== this.dnsProxyPort || upstreamDns !== this.upstreamDnsInput ||
+        upstreamAuto !== this.upstreamAutoEnabled));
+    this.applyImportedFilterChanges(restart);
     return true;
   }
 
-  private applyImportedFilterChanges(fullMode: boolean, blockAaaa: boolean, blockIpv6Connections: boolean): void {
+  private configApplyPendingMessage(): string {
+    return this.tri('Settings saved. Restart filtering to apply all changes.',
+      '配置已保存，部分更改未生效，请重新启动过滤。', '設定已儲存，部分變更尚未生效，請重新啟動過濾。');
+  }
+
+  private applyImportedFilterChanges(restart: boolean): void {
     if (!this.activeRunning()) {
       return;
     }
-    if (!this.writeRuntimeRules(this.rulesText)) {
-      this.setConfigFeedback(this.t('saveRulesFailed'));
+    if (!this.writeRuntimeRules(this.rulesText) || !this.writeUpstreamFile()) {
       return;
     }
-    this.writeUpstreamFile();
-    // Both DNS engines receive their IPv6 policy when the filter starts.
-    if (fullMode !== this.fullModeEnabled || blockAaaa !== this.blockAaaa ||
-      blockIpv6Connections !== this.blockIpv6Connections) {
+    this.rulesDirty = false;
+    if (restart) {
       this.restartActiveFilter();
     } else {
       this.applySavedRules();
@@ -2876,7 +2956,7 @@ struct Index {
         if (enabled && !this.configSyncDeviceId) {
           this.configSyncDeviceId = util.generateRandomUUID();
         }
-        if (!this.savePersistState(true)) {
+        if (!this.savePersistState()) {
           throw new Error('Could not save sync preference');
         }
       }
@@ -2889,7 +2969,7 @@ struct Index {
     } catch (_) {
       this.configSyncEnabled = false;
       configSync.disable();
-      this.savePersistState(true);
+      this.savePersistState();
       this.setConfigSyncStatus(this.configSyncFailed());
     } finally {
       const state = configSync.isEnabled(this.onConfigSyncAvailable) ?
@@ -2970,8 +3050,11 @@ struct Index {
         }
         const config = delivery.payload ? this.parseSyncedConfig(delivery.payload.config) : undefined;
         const changed = config ? this.applySyncedConfig(config) : false;
+        const applyPending = changed && this.activeRunning() && this.rulesDirty;
         await configSync.finishDelivery(delivery, config !== undefined);
-        if (config) {
+        if (applyPending) {
+          this.setConfigSyncStatus(this.configApplyPendingMessage());
+        } else if (config) {
           this.setConfigSyncStatus(delivery.continuation ?
             this.tri('App continued. Settings are ready.', '已接续应用，配置已就绪。', '已接續應用程式，設定已就緒。') :
             changed ? this.tri('Synced settings received.', '已接收同步配置。', '已接收同步設定。') :
@@ -2987,55 +3070,54 @@ struct Index {
 
   // ----- Advanced DNS settings (full mode) -----
 
+  private saveAdvancedDns(next: AdvancedDnsConfig): void {
+    const previous = this.advancedDns;
+    this.advancedDns = next;
+    this.applyFullModeConfigChange(() => { this.advancedDns = previous; });
+  }
+
   private setBlockingMode(mode: string): void {
     const next: AdvancedDnsConfig = this.cloneAdvancedDns();
     next.blockingMode = mode;
-    this.advancedDns = next;
-    this.applyFullModeConfigChange();
+    this.saveAdvancedDns(next);
   }
 
   private setUpstreamMode(mode: string): void {
     const next: AdvancedDnsConfig = this.cloneAdvancedDns();
     next.upstreamMode = mode;
-    this.advancedDns = next;
-    this.applyFullModeConfigChange();
+    this.saveAdvancedDns(next);
   }
 
   private setEnableDnssec(value: boolean): void {
     const next: AdvancedDnsConfig = this.cloneAdvancedDns();
     next.enableDnssec = value;
-    this.advancedDns = next;
-    this.applyFullModeConfigChange();
+    this.saveAdvancedDns(next);
   }
 
   private setCacheEnabled(value: boolean): void {
     const next: AdvancedDnsConfig = this.cloneAdvancedDns();
     next.cacheEnabled = value;
-    this.advancedDns = next;
-    this.applyFullModeConfigChange();
+    this.saveAdvancedDns(next);
   }
 
   private setCacheOptimistic(value: boolean): void {
     const next: AdvancedDnsConfig = this.cloneAdvancedDns();
     next.cacheOptimistic = value;
-    this.advancedDns = next;
-    this.applyFullModeConfigChange();
+    this.saveAdvancedDns(next);
   }
 
   private setCacheSizeMb(value: number): void {
     const v: number = Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
     const next: AdvancedDnsConfig = this.cloneAdvancedDns();
     next.cacheSizeMb = v;
-    this.advancedDns = next;
-    this.applyFullModeConfigChange();
+    this.saveAdvancedDns(next);
   }
 
   private setRatelimit(value: number): void {
     const v: number = Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
     const next: AdvancedDnsConfig = this.cloneAdvancedDns();
     next.ratelimit = v;
-    this.advancedDns = next;
-    this.applyFullModeConfigChange();
+    this.saveAdvancedDns(next);
   }
 
   private blockingModeLabel(mode: string): string {
@@ -3199,7 +3281,7 @@ struct Index {
   }
 
   private ruleProfileRenderKey(profile: RuleProfile): string {
-    return `${profile.id}_${profile.updatedAt}_${profile.enabled ? '1' : '0'}_${this.ruleSaveFailures}`;
+    return `${profile.id}_${profile.updatedAt}_${profile.enabled ? '1' : '0'}_${this.listSaveFailures}`;
   }
 
   private ruleProfileIndex(profileId: string): number {
@@ -3742,135 +3824,229 @@ struct Index {
   }
 
   private updateDnsCacheTtl(value: string): void {
+    const previous = this.dnsCacheTtlSeconds;
+    const input = this.dnsCacheTtlInput;
     this.dnsCacheTtlInput = value;
     this.dnsCacheTtlSeconds = this.parseDnsCacheTtlInput(value);
-    this.savePersistState();
+    this.savePreference(() => {
+      this.dnsCacheTtlSeconds = previous;
+      this.dnsCacheTtlInput = input;
+    });
   }
 
-  // Plain IPv4/IPv6 literal — the only upstream form the lightweight C++ engine
-  // accepts (it inet_pton()s the string and talks plain Do53 over UDP/TCP).
-  private isValidUpstreamIp(value: string): boolean {
-    const v: string = value.trim();
-    if (v.length === 0) {
+  private resetProbe(): void {
+    if (this.probeBatch !== 0) {
+      vpnclientbridge.endDnsProbe(this.probeBatch);
+      this.probeBatch = 0;
+    }
+    this.probeQueued = false;
+    this.probeResults = [];
+    this.probeInput = '';
+  }
+
+  private probeKey(): string {
+    return (this.fullModeEnabled ? 'full:' : 'lite:') + this.upstreamDnsInput;
+  }
+
+  // Reuse the foreground status tick only while this panel is on screen.
+  private checkProbeNetwork(): void {
+    if (!this.probePanelVisible || !this.pageVisible) {
+      return;
+    }
+    if (this.probeInput && this.probeInput !== this.probeKey()) {
+      this.resetProbe();
+    }
+    let current: number;
+    try {
+      current = connection.getDefaultNetSync().netId;
+    } catch (_) {
+      // A failed network lookup is not evidence of a different connection.
+      return;
+    }
+    if (current === this.probeNetwork) {
+      return;
+    }
+    const changed = this.probeNetwork >= 0;
+    this.probeNetwork = current;
+    this.resetProbe();
+    if (changed && current > 0 && this.probeOnNetworkChange) {
+      this.probeQueued = true;
+    }
+  }
+
+  private updateProbePreference(enabled: boolean): void {
+    const previous = this.probeOnNetworkChange;
+    if (previous === enabled) {
+      return;
+    }
+    if (enabled) {
+      this.checkProbeNetwork();
+    }
+    this.probeOnNetworkChange = enabled;
+    if (!this.savePreference(() => { this.probeOnNetworkChange = previous; })) {
+      return;
+    }
+    if (!enabled) {
+      this.probeQueued = false;
+    }
+  }
+
+  private async runProbe(): Promise<void> {
+    if (this.probeBatch !== 0 || !this.pageVisible || !this.probePanelVisible) {
+      return;
+    }
+    this.checkProbeNetwork();
+    this.resetProbe();
+    const targets = probeTargets(this.upstreamDnsInput, this.fullModeEnabled);
+    if (targets.length === 0) {
+      return;
+    }
+    const ticket: number = vpnclientbridge.beginDnsProbe();
+    this.probeBatch = ticket;
+    this.probeInput = this.probeKey();
+    const bootstrap = probeBootstrap(this.upstreamDnsInput);
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (ticket === this.probeBatch && next < targets.length) {
+        const value = targets[next++];
+        let ms = -1;
+        try {
+          ms = await taskpool.execute(probeResolver, ticket, value, plainResolver(value) ? '' : bootstrap) as number;
+        } catch (_) {}
+        if (ticket !== this.probeBatch) {
+          return;
+        }
+        this.checkProbeNetwork();
+        if (ticket !== this.probeBatch) {
+          return;
+        }
+        const result: ResolverLatency = { value, ms };
+        this.probeResults = this.probeResults.concat([result]);
+      }
+    };
+    try {
+      await Promise.all([worker(), worker(), worker()]);
+    } finally {
+      if (ticket === this.probeBatch) {
+        vpnclientbridge.endDnsProbe(ticket);
+        this.probeBatch = 0;
+      }
+    }
+  }
+
+  private probeMs(value: string): number {
+    return this.probeResults.find((item: ResolverLatency) => item.value === value)?.ms ?? 0;
+  }
+
+  private probeTint(ms: number): string {
+    if (ms < 0 || ms >= 250) {
+      return this.isDarkModeActive() ? '#FF9EAA' : '#BE3150';
+    }
+    if (ms >= 100) {
+      return this.isDarkModeActive() ? '#FFCA81' : '#9D5404';
+    }
+    return this.accentGreenTone();
+  }
+
+  private applyProbeOrder(): void {
+    this.checkProbeNetwork();
+    if (this.probeBatch !== 0 || this.probeInput !== this.probeKey() || this.probeResults.length < 2 ||
+      !this.probeResults.some((result: ResolverLatency) => result.ms > 0)) {
+      return;
+    }
+    const ranked = rankResolvers(this.upstreamDnsInput, this.fullModeEnabled, this.probeResults);
+    const changed = ranked.join('\n') !== resolverList(this.upstreamDnsInput).join('\n');
+    if (changed && !this.persistResolvers(ranked, this.savedResolvers)) {
+      return;
+    }
+    this.probeInput = this.probeKey();
+    this.resolverDisplayOrder = [];
+    this.ensurePromptAction()?.showToast({ message: changed ?
+      this.tri('Sorted by latency', '已按延迟排序', '已按延遲排序') :
+      this.tri('Order unchanged', '顺序未变', '順序未變') });
+  }
+
+  private resolverSelectionLabel(): string {
+    const count = selectedResolvers(this.upstreamDnsInput, this.fullModeEnabled).length;
+    return count > 0 ? this.tri(String(count) + ' selected', '已选 ' + count + ' 个地址', '已選 ' + count + ' 個位址') :
+      this.tri('No selection. Using DNSPod (119.29.29.29).', '未选择时默认使用 DNSPod（119.29.29.29）。',
+        '未選擇時預設使用 DNSPod（119.29.29.29）。');
+  }
+
+  private resolverChoices(): DnsServer[] {
+    return dnsCards(this.upstreamDnsInput, this.savedResolvers, this.fullModeEnabled, this.resolverDisplayOrder);
+  }
+
+  private persistResolvers(values: string[], saved: string[]): boolean {
+    const previous = this.upstreamDnsInput;
+    const library = this.savedResolvers;
+    this.upstreamDnsInput = values.join('\n');
+    this.savedResolvers = saved.filter((value: string) => !values.includes(value));
+    if (this.upstreamDnsInput === previous) {
+      return this.savePreference(() => { this.savedResolvers = library; });
+    }
+    if (!this.saveUpstreamSettings(() => {
+      this.upstreamDnsInput = previous;
+      this.savedResolvers = library;
+    })) {
       return false;
     }
-    if (v.includes(':')) {
-      return /^[0-9a-fA-F:.]+$/.test(v);
-    }
-    const parts: string[] = v.split('.');
-    if (parts.length !== 4) {
-      return false;
-    }
-    for (const part of parts) {
-      if (!/^\d{1,3}$/.test(part)) {
-        return false;
-      }
-      if (parseInt(part, 10) > 255) {
-        return false;
-      }
-    }
+    this.resolverError = '';
     return true;
   }
 
-  // AdGuardHome upstream forms only the full engine understands: scheme URLs
-  // (DoH https://, DoT tls://, DoQ quic://, h3://, sdns://, tcp/udp://),
-  // domain-specific [/example.com/]server syntax, and bare hostname[:port].
-  private isAdvancedUpstream(value: string): boolean {
-    const v: string = value.trim();
-    if (v.length === 0) {
-      return false;
+  private changeResolver(item: DnsServer, action: 'toggle' | 'move' | 'delete'): void {
+    if (item.advanced && !this.fullModeEnabled) {
+      return;
     }
-    if (/^(udp|tcp|tls|https|h3|quic|sdns):\/\/\S+$/i.test(v)) {
-      return true;
+    let values = resolverList(this.upstreamDnsInput);
+    const saved = this.savedResolvers.filter((value: string) => value !== item.value);
+    if (action === 'move') {
+      values = moveResolverUp(values, item.value, this.fullModeEnabled);
+    } else if (action === 'delete' || item.position > 0) {
+      values = values.filter((value: string) => value !== item.value);
+      if (action !== 'delete' && item.custom) {
+        saved.push(item.value);
+      }
+    } else if (item.advanced && !advancedResolver(item.value)) {
+      this.ensurePromptAction()?.showToast({ message: this.t('upstreamDnsInvalid') });
+      return;
+    } else {
+      values.push(item.value);
     }
-    if (/^\[\/.*\/\].+$/.test(v)) {
-      return true;
-    }
-    // hostname (must contain a dot) with optional :port, e.g. dns.google:853
-    if (/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+(:\d{1,5})?$/.test(v)) {
-      return true;
-    }
-    return false;
-  }
-
-  // An upstream entry is valid for the active engine: full mode also accepts the
-  // encrypted/advanced forms above; the lightweight engine is restricted to IPs.
-  private isValidUpstreamEntry(value: string, allowAdvanced: boolean): boolean {
-    if (this.isValidUpstreamIp(value)) {
-      return true;
-    }
-    return allowAdvanced && this.isAdvancedUpstream(value);
-  }
-
-  // Whether the current input holds entries the lightweight engine cannot use.
-  // Drives the inline warning shown when DoH/DoT is left in place on lite mode.
-  private upstreamInputHasUnsupportedForLite(): boolean {
-    if (this.fullModeEnabled) {
-      return false;
-    }
-    return this.splitUpstreamEntries(this.upstreamDnsInput).some((e: string) => !this.isValidUpstreamIp(e));
-  }
-
-  private splitUpstreamEntries(value: string): string[] {
-    return value.split(/[\s,;]+/).map((s: string) => s.trim()).filter((s: string) => s.length > 0);
-  }
-
-  private onUpstreamDnsInputChange(value: string): void {
-    this.upstreamDnsInput = value;
-    this.savePersistState();
-  }
-
-  // Encrypted upstream quick-fills (DoH/DoT). Full engine only — the chips are
-  // disabled when the lightweight engine is active.
-  private upstreamEncryptedPresets(): UpstreamPreset[] {
-    return [
-      { label: 'AliDNS DoH', value: 'https://dns.alidns.com/dns-query' },
-      { label: 'DNSPod DoH', value: 'https://doh.pub/dns-query' },
-      { label: 'AdGuard DoH', value: 'https://dns.adguard-dns.com/dns-query' },
-      { label: 'AliDNS DoT', value: 'tls://dns.alidns.com' },
-    ];
-  }
-
-  // Tap a preset to append it to the failover list (deduped), then apply.
-  private addUpstreamPreset(ip: string): void {
-    const entries: string[] = this.splitUpstreamEntries(this.upstreamDnsInput);
-    if (!entries.includes(ip)) {
-      entries.push(ip);
-    }
-    this.applyUpstreamDns(entries.join('\n'));
-  }
-
-  // Persist the upstream list and write the file the VPN extension watches.
-  // The list is tried in order with failover. While running it hot-applies
-  // within ~1s; otherwise it is read at next start. Empty restores the default.
-  private applyUpstreamDns(value: string): void {
-    const entries: string[] = this.splitUpstreamEntries(value);
-    const allowAdvanced: boolean = this.fullModeEnabled;
-    for (const entry of entries) {
-      if (!this.isValidUpstreamEntry(entry, allowAdvanced)) {
-        // Distinguish "wrong format" from "right format, wrong engine" so a user
-        // who pastes a DoH URL on the lightweight engine knows to switch modes.
-        this.errorText = (!allowAdvanced && this.isAdvancedUpstream(entry))
-          ? this.t('upstreamDnsLiteOnlyIp')
-          : this.t('upstreamDnsInvalid');
-        return;
+    const preserveResults = action === 'move' && this.probeInput === this.probeKey();
+    const order = action === 'toggle' ? this.resolverChoices().map((card: DnsServer) => card.value) : [];
+    if (this.persistResolvers(values, saved)) {
+      this.resolverDisplayOrder = order;
+      if (!preserveResults) {
+        this.resetProbe();
+      } else {
+        this.probeInput = this.probeKey();
       }
     }
-    const cleaned: string[] = [];
+  }
+
+  private addResolvers(): void {
+    const entries = resolverList(this.resolverDraft);
+    if (entries.length === 0 || entries.some((v: string) => !plainResolver(v) && !advancedResolver(v))) {
+      this.resolverError = this.t('upstreamDnsInvalid');
+      return;
+    }
+    if (!this.fullModeEnabled && entries.some((v: string) => !plainResolver(v))) {
+      this.resolverError = this.t('upstreamDnsLiteOnlyIp');
+      return;
+    }
+    const values = resolverList(this.upstreamDnsInput);
     for (const entry of entries) {
-      if (!cleaned.includes(entry)) {
-        cleaned.push(entry);
+      if (!values.includes(entry)) {
+        values.push(entry);
       }
     }
-    const text: string = cleaned.join('\n');
-    this.upstreamDnsInput = text;
-    this.savePersistState();
-    this.errorText = '';
-    this.writeUpstreamFile();
-    this.appendDebugLog(`==/vpn_ui/upstream_set/ auto=${this.upstreamAutoEnabled} upstream=${text.length > 0 ? cleaned.join(',') : DEFAULT_UPSTREAM_DNS_IP}`);
-    try {
-      this.ensurePromptAction()?.showToast({ message: this.t('upstreamDnsApplied') });
-    } catch (_) {
+    if (this.persistResolvers(values, this.savedResolvers)) {
+      this.resolverDisplayOrder = [];
+      this.resetProbe();
+      this.resolverDraft = '';
+      this.editingResolvers = false;
     }
   }
 
@@ -3882,8 +4058,21 @@ struct Index {
     return this.upstreamAutoEnabled ? `${UPSTREAM_AUTO_MARKER}\n${manual}` : manual;
   }
 
-  private writeUpstreamFile(): void {
-    this.writeTextFile(this.upstreamDnsFilePath, this.upstreamFileText());
+  private writeUpstreamFile(): boolean {
+    return this.writeAtomicTextFile(this.upstreamDnsFilePath, this.upstreamFileText());
+  }
+
+  private saveUpstreamSettings(rollback: () => void): boolean {
+    if (!this.savePreference(rollback)) {
+      return false;
+    }
+    if (!this.writeUpstreamFile()) {
+      rollback();
+      this.savePersistState();
+      this.showPreferenceSaveError();
+      return false;
+    }
+    return true;
   }
 
   // DNS-proxy mode resolves the upstream in THIS process (no VPN extension), so
@@ -3907,7 +4096,7 @@ struct Index {
         if (ip.startsWith('127.') || ip === '::1' || lower.startsWith('fe80') || lower.includes('%')) {
           return;
         }
-        if (this.isValidUpstreamIp(ip)) {
+        if (plainResolver(ip)) {
           out.push(ip);
         }
       });
@@ -3940,11 +4129,13 @@ struct Index {
     if (value && !this.upstreamAutoAvailable()) {
       return;
     }
+    const previous = this.upstreamAutoEnabled;
     this.upstreamAutoEnabled = value;
-    this.savePersistState();
     // Rewrite the file the VPN extension watches: lite mode hot-reloads within
     // ~1s, full mode applies on next restart. (Proxy mode uses the manual list.)
-    this.writeUpstreamFile();
+    if (!this.saveUpstreamSettings(() => { this.upstreamAutoEnabled = previous; })) {
+      return;
+    }
     this.appendDebugLog(`==/vpn_ui/upstream_auto/ ${value}`);
     try {
       this.ensurePromptAction()?.showToast({ message: this.t('upstreamDnsApplied') });
@@ -3970,9 +4161,14 @@ struct Index {
     const days = this.parseLogLimitInput(value, this.logRetentionDays);
     this.logRetentionDaysInput = `${days}`;
     if (days !== this.logRetentionDays) {
+      const previous = this.logRetentionDays;
       this.logRetentionDays = days;
-      this.lastDnsLogPruneAt = 0;
-      this.savePersistState(true);
+      if (this.savePreference(() => {
+        this.logRetentionDays = previous;
+        this.logRetentionDaysInput = String(previous);
+      })) {
+        this.lastDnsLogPruneAt = 0;
+      }
     }
   }
 
@@ -3980,20 +4176,27 @@ struct Index {
     const size = this.parseLogLimitInput(value, this.logMaxSizeMb);
     this.logMaxSizeMbInput = `${size}`;
     if (size !== this.logMaxSizeMb) {
+      const previous = this.logMaxSizeMb;
       this.logMaxSizeMb = size;
-      this.lastDnsLogPruneAt = 0;
-      this.savePersistState(true);
+      if (this.savePreference(() => {
+        this.logMaxSizeMb = previous;
+        this.logMaxSizeMbInput = String(previous);
+      })) {
+        this.lastDnsLogPruneAt = 0;
+      }
     }
   }
 
   private updateClearDnsLogOnStart(value: boolean): void {
+    const previous = this.clearDnsLogOnStart;
     this.clearDnsLogOnStart = value;
-    this.savePersistState();
+    this.savePreference(() => { this.clearDnsLogOnStart = previous; });
   }
 
   private updateClearDebugLogOnStart(value: boolean): void {
+    const previous = this.clearDebugLogOnStart;
     this.clearDebugLogOnStart = value;
-    this.savePersistState();
+    this.savePreference(() => { this.clearDebugLogOnStart = previous; });
   }
 
   private updateIpv6Blocking(blockAaaa: boolean, blockConnections: boolean): void {
@@ -4005,7 +4208,7 @@ struct Index {
     const previousConnections = this.blockIpv6Connections;
     this.blockAaaa = blockAaaa;
     this.blockIpv6Connections = blockConnections;
-    if (!this.savePersistState(true)) {
+    if (!this.savePersistState()) {
       this.blockAaaa = previousAaaa;
       this.blockIpv6Connections = previousConnections;
       this.errorText = this.tri('Could not save IPv6 settings.', '无法保存 IPv6 设置。', '無法儲存 IPv6 設定。');
@@ -4015,12 +4218,16 @@ struct Index {
   }
 
   private canChangeFilterSettings(): boolean {
-    return !this.busy && !this.stopping && !this.homeStarting() &&
+    return !this.launchStatusPending && this.pendingVpnStart === undefined && !this.autoRestarting &&
+      !this.busy && !this.stopping && !this.homeStarting() &&
       (this.proxyModeEnabled || (this.status.phase !== 'starting' && this.status.phase !== 'creating' &&
         this.status.phase !== 'stopping'));
   }
 
   private restartActiveFilter(): void {
+    if (!this.canChangeFilterSettings()) {
+      return;
+    }
     if (this.proxyModeEnabled && this.dnsProxyRunning) {
       void this.startDnsProxy(true);
     } else if (!this.proxyModeEnabled && this.status.running) {
@@ -4034,11 +4241,14 @@ struct Index {
     }
     const previousMode: boolean = this.fullModeEnabled;
     this.fullModeEnabled = full;
-    if (!this.savePersistState(true)) {
+    if (!this.savePersistState()) {
       this.fullModeEnabled = previousMode;
       this.errorText = this.tri('Could not save engine settings.', '无法保存引擎设置。', '無法儲存引擎設定。');
       return;
     }
+    this.resolverError = '';
+    this.resolverDisplayOrder = [];
+    this.resetProbe();
     this.restartActiveFilter();
     const message: string = full
       ? this.tri('Switched to full engine · powerful & fully compatible',
@@ -4065,19 +4275,29 @@ struct Index {
     return this.proxyModeEnabled ? this.dnsProxyRunning : this.status.running;
   }
 
-  // Switch the home network mode. Only allowed while nothing is running (the
-  // segmented control is disabled otherwise), so the two modes never overlap.
+  private canSwitchNetworkMode(): boolean {
+    return !this.status.running && !this.dnsProxyRunning && this.canChangeFilterSettings();
+  }
+
   private setNetworkProxyMode(proxy: boolean): void {
-    if (this.proxyModeEnabled === proxy) {
+    if (this.proxyModeEnabled === proxy || !this.canSwitchNetworkMode()) {
       return;
     }
+    const previous = this.proxyModeEnabled;
     this.proxyModeEnabled = proxy;
+    if (!this.savePreference(() => { this.proxyModeEnabled = previous; })) {
+      return;
+    }
+    this.resetNetworkModeIntent();
+  }
+
+  private resetNetworkModeIntent(): void {
+    this.autoStartPending = false;
     // The watchdog must not restart the previous mode's service after a switch.
     this.vpnDesiredRunning = false;
     this.dnsProxyDesiredRunning = false;
     this.autoRestartAttempts = 0;
     this.autoRestartGaveUp = false;
-    this.savePersistState();
   }
 
   // The validated DNS-proxy listen port (1024-65535). Falls back to the default
@@ -4093,6 +4313,8 @@ struct Index {
 
   // Persist an edited DNS-proxy port, with inline validation feedback.
   private onDnsProxyPortChange(value: string): void {
+    const previous = this.dnsProxyPort;
+    const feedback = this.dnsProxyPortFeedback;
     this.dnsProxyPort = value;
     const trimmed: string = value.trim();
     const p: number = parseInt(trimmed, 10);
@@ -4101,7 +4323,10 @@ struct Index {
     } else {
       this.dnsProxyPortFeedback = '';
     }
-    this.savePersistState();
+    this.savePreference(() => {
+      this.dnsProxyPort = previous;
+      this.dnsProxyPortFeedback = feedback;
+    });
   }
 
   // The validated AdGuardHome web panel port (full engine only). Falls back to
@@ -4172,13 +4397,16 @@ struct Index {
     if (this.aghWebEnabled === value) {
       return;
     }
+    const previous = this.aghWebEnabled;
     this.aghWebEnabled = value;
-    this.applyFullModeConfigChange();
+    this.applyFullModeConfigChange(() => { this.aghWebEnabled = previous; });
   }
 
   // Persist an edited panel port, with inline validation feedback (range + must
   // differ from the DNS-proxy port).
   private onAghHttpPortChange(value: string): void {
+    const previous = this.aghHttpPort;
+    const feedback = this.aghHttpPortFeedback;
     this.aghHttpPort = value;
     const trimmed: string = value.trim();
     const p: number = parseInt(trimmed, 10);
@@ -4189,7 +4417,10 @@ struct Index {
     } else {
       this.aghHttpPortFeedback = '';
     }
-    this.savePersistState();
+    this.savePreference(() => {
+      this.aghHttpPort = previous;
+      this.aghHttpPortFeedback = feedback;
+    });
   }
 
   // Shown when a user taps a full-engine-only settings row while the lightweight
@@ -5205,48 +5436,24 @@ struct Index {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
-  private async initWindowAvoidPadding(): Promise<void> {
-    try {
-      this.mainWindow = await window.getLastWindow(this.getHostContext());
-      this.updateWindowAvoidPadding();
-      if (!this.hasBoundWindowAvoidAreaListeners && this.mainWindow !== undefined) {
-        this.mainWindow.on('avoidAreaChange', () => {
-          this.updateWindowAvoidPadding();
-        });
-        this.mainWindow.on('windowSizeChange', () => {
-          this.updateWindowAvoidPadding();
-          this.promptAction = this.getUIContext().getPromptAction();
-        });
-        this.hasBoundWindowAvoidAreaListeners = true;
-      }
-    } catch (_) {
-      this.avoidPaddingTop = 0;
-      this.avoidPaddingBottom = 0;
-    }
-  }
-
-  private updateWindowAvoidPadding(): void {
-    if (this.mainWindow === undefined) {
-      this.avoidPaddingTop = 0;
-      this.avoidPaddingBottom = 0;
-      return;
-    }
+  private updateWindowAvoidPadding(win: window.Window): void {
     try {
       const uiContext = this.getUIContext();
-      const rect = this.mainWindow.getWindowProperties().windowRect;
+      const rect = win.getWindowProperties().windowRect;
       this.windowWidthVp = uiContext.px2vp(rect.width);
       this.windowHeightVp = uiContext.px2vp(rect.height);
+      try { this.promptAction = uiContext.getPromptAction(); } catch (_) {}
       let topInsetVp = 0;
       let bottomInsetVp = 0;
       try {
-        const systemArea: window.AvoidArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+        const systemArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
         topInsetVp = Math.max(topInsetVp, uiContext.px2vp(systemArea.topRect.height));
         bottomInsetVp = Math.max(bottomInsetVp, uiContext.px2vp(systemArea.bottomRect.height));
       } catch (_) {
       }
       try {
         const navArea: window.AvoidArea =
-          this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+          win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
         bottomInsetVp = Math.max(bottomInsetVp, uiContext.px2vp(navArea.bottomRect.height));
       } catch (_) {
       }
@@ -5307,21 +5514,47 @@ struct Index {
   }
 
   private setLanguage(lang: LangCode): void {
+    const previous = this.language;
     this.applyPreferredLanguage(lang);
-    this.savePersistState();
+    this.savePreference(() => { this.applyPreferredLanguage(previous); });
   }
 
   private setTheme(mode: number): void {
+    const previous = this.themeMode;
     this.applyTheme(mode);
-    this.savePersistState();
+    this.savePreference(() => { this.applyTheme(previous); });
   }
 
   private setPalette(id: string): void {
     const next = shieldPalette(id).id;
     if (this.paletteId !== next) {
+      const previous = this.paletteId;
       this.paletteId = next;
-      this.savePersistState();
+      this.savePreference(() => { this.paletteId = previous; });
     }
+  }
+
+  private savePreference(rollback: () => void): boolean {
+    if (this.savePersistState()) {
+      return true;
+    }
+    rollback();
+    this.syncKeepAliveEnabledFlag();
+    this.showPreferenceSaveError();
+    return false;
+  }
+
+  private showPreferenceSaveError(): void {
+    const message = this.tri('Could not save the change. Restored the previous setting.',
+      '保存失败，已恢复原设置。', '儲存失敗，已還原原有設定。');
+    try {
+      const prompt = this.ensurePromptAction();
+      if (prompt) {
+        prompt.showToast({ message });
+        return;
+      }
+    } catch (_) {}
+    this.errorText = message;
   }
 
   private paletteColors(): ShieldColors {
@@ -5344,6 +5577,7 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.releaseWindow?.();
     this.ensurePromptAction();
     this.ensureRuntimeFiles();
     this.loadPersistState();
@@ -5358,9 +5592,9 @@ struct Index {
     this.writeNotifyConfigFile();
     this.ensureRuleProfilesInitialized();
     this.migrateLegacyHTTPSRules();
-    this.autoStartAttempted = false;
+    this.autoStartPending = this.autoStartFilterEnabled;
     this.applyTheme(this.themeMode);
-    this.initWindowAvoidPadding();
+    this.releaseWindow = observePageWindow(this.getHostContext(), (win) => this.updateWindowAvoidPadding(win));
     if (this.keepAliveStatusText.length === 0) {
       this.keepAliveStatusText = this.t('keepAliveOffStatus');
     }
@@ -5376,17 +5610,22 @@ struct Index {
     }
     this.loadRulesText();
     this.loadAppVersion();
-    this.refreshAll();
     this.syncDnsProxyRunning();
+    this.refreshAll();
     this.initDnsDb().catch(() => {
     });
     void this.updateConfigSync(this.configSyncEnabled);
-    void this.tryAutoStartFilterOnLaunch();
     this.touchUiWatch(true);
     this.startRefreshTimer();
   }
 
   aboutToDisappear(): void {
+    this.releaseWindow?.();
+    this.releaseWindow = undefined;
+    this.pageVisible = false;
+    this.probePanelVisible = false;
+    this.resetProbe();
+    this.pendingLinkNotice = undefined;
     if (this.showNetworkActivity) {
       this.closeRequestHistory();
     }
@@ -5406,6 +5645,7 @@ struct Index {
   // the VPN extension drop its status pump to the slow idle heartbeat.
   onPageShow(): void {
     this.pageVisible = true;
+    this.showPendingLinkNotice();
     this.uiWatchSinceMs = Date.now();
     this.touchUiWatch(true);
     this.startRefreshTimer();
@@ -5415,6 +5655,7 @@ struct Index {
 
   onPageHide(): void {
     this.pageVisible = false;
+    this.resetProbe();
     this.stopRefreshTimer();
   }
 
@@ -5564,7 +5805,10 @@ struct Index {
       allowedLabel: this.t('allowed'),
       totalLabel: this.t('notificationTotal'),
     };
-    this.writeTextFile(this.notifyConfigFilePath, JSON.stringify(config));
+    // The main preferences have already been committed. Retry a failed mirror
+    // from the latest settings without rolling back unrelated preferences.
+    this.notifyConfigRetryAt = this.writeAtomicTextFile(this.notifyConfigFilePath, JSON.stringify(config))
+      ? 0 : Date.now() + 5000;
   }
 
   // Best-effort: ask the user to allow notifications so the persistent stats
@@ -5582,10 +5826,16 @@ struct Index {
   }
 
   private async onPersistentNotificationChange(value: boolean): Promise<void> {
+    const previous = this.persistentNotificationEnabled;
     this.persistentNotificationEnabled = value;
-    this.savePersistState();
+    if (!this.savePreference(() => { this.persistentNotificationEnabled = previous; })) {
+      return;
+    }
     if (value) {
       await this.ensureNotificationPermission();
+      if (!this.persistentNotificationEnabled) {
+        return;
+      }
     }
     // VPN mode applies via notify.json (savePersistState wrote it); proxy mode is
     // published from this process, so react immediately.
@@ -5603,8 +5853,11 @@ struct Index {
     if (next === this.notificationRefreshSeconds) {
       return;
     }
+    const previous = this.notificationRefreshSeconds;
     this.notificationRefreshSeconds = next;
-    this.savePersistState();
+    if (!this.savePreference(() => { this.notificationRefreshSeconds = previous; })) {
+      return;
+    }
     // Re-pace the proxy-mode publisher immediately when running.
     if (this.proxyModeEnabled && this.dnsProxyRunning && this.persistentNotificationEnabled) {
       this.startProxyNotify();
@@ -5767,7 +6020,9 @@ struct Index {
       } else {
         this.language = this.detectSystemLang();
       }
-      if (typeof state.themeMode === 'number') {
+      if (state.themeMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ||
+        state.themeMode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT ||
+        state.themeMode === ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET) {
         this.themeMode = state.themeMode;
       }
       this.paletteId = shieldPalette(typeof state.paletteId === 'string' ? state.paletteId : DEFAULT_SHIELD_PALETTE).id;
@@ -5802,8 +6057,10 @@ struct Index {
         && Number.isFinite(state.notificationRefreshSeconds)) {
         this.notificationRefreshSeconds = this.clampNotificationRefreshSeconds(state.notificationRefreshSeconds);
       }
-      if (typeof state.currentTab === 'number' && state.currentTab >= 0 && state.currentTab <= 2) {
-        this.currentTab = state.currentTab;
+      this.probeOnNetworkChange = state.probeOnNetworkChange === true;
+      if (Array.isArray(state.savedResolvers)) {
+        this.savedResolvers = state.savedResolvers.filter((entry: string) =>
+          typeof entry === 'string' && entry.length > 0);
       }
       if (typeof state.upstreamDnsIp === 'string') {
         this.upstreamDnsInput = state.upstreamDnsIp.trim();
@@ -5871,14 +6128,19 @@ struct Index {
           if (url.length === 0) {
             return;
           }
+          // A download from a previous process cannot complete in this one.
+          // Keep a usable cache, or let the user explicitly retry the list.
+          const interrupted = s.state === 'loading' && !this.subFetches.has(url);
+          const missing = interrupted && this.fileByteSize(this.subCacheFilePath(url)) === 0;
           subs.push({
             id: typeof s?.id === 'number' && s.id > 0 ? Math.floor(s.id) : index + 1,
             name: typeof s?.name === 'string' && s.name.trim().length > 0 ? s.name.trim() : url,
             url: url,
-            enabled: s?.enabled !== false,
-            state: typeof s?.state === 'string' ? s.state : undefined,
-            lines: typeof s?.lines === 'number' ? s.lines : undefined,
-            err: typeof s?.err === 'string' ? s.err : undefined,
+            enabled: !missing && s.enabled !== false,
+            state: interrupted ? (missing ? 'failed' : 'ok') : (typeof s.state === 'string' ? s.state : undefined),
+            lines: typeof s.lines === 'number' ? s.lines : undefined,
+            err: missing ? this.tri('Download interrupted. Enable to retry.', '下载中断，请重新启用以重试。',
+              '下載中斷，請重新啟用以重試。') : (typeof s.err === 'string' ? s.err : undefined),
           });
         });
         this.filterSubscriptions = this.dedupeSubscriptions(subs);
@@ -5944,13 +6206,13 @@ struct Index {
         }
       }
       if (migrateLogDefaults || migrateServiceRules) {
-        this.savePersistState(true);
+        this.savePersistState();
       }
     } catch (_) {
     }
   }
 
-  private savePersistState(atomic: boolean = false): boolean {
+  private savePersistState(): boolean {
     this.syncKeepAliveEnabledFlag();
     const state: PersistState = {
       configSyncEnabled: this.configSyncEnabled,
@@ -5970,6 +6232,8 @@ struct Index {
       blockAaaa: this.blockAaaa,
       blockIpv6Connections: this.blockIpv6Connections,
       upstreamDnsIp: this.upstreamDnsInput,
+      savedResolvers: this.savedResolvers,
+      probeOnNetworkChange: this.probeOnNetworkChange,
       upstreamAutoEnabled: this.upstreamAutoEnabled,
       logRetentionDays: this.logRetentionDays,
       logMaxSizeMb: this.logMaxSizeMb,
@@ -5992,32 +6256,30 @@ struct Index {
       appTunnelEnabled: this.appTunnelEnabled,
       appTunnelRules: this.appTunnelRules,
       httpsPathsEnabled: this.httpsPathsEnabled,
-      httpsPaths: this.httpsPaths,
-      currentTab: this.currentTab,
+      httpsPaths: this.httpsPaths
     };
     const serialized = JSON.stringify(state);
-    const saved = atomic ? this.writeAtomicTextFile(this.stateFilePath, serialized)
-      : this.writeTextFile(this.stateFilePath, serialized);
+    // Settings and rules share this file. A short write must leave the previous snapshot intact.
+    if (!this.writeAtomicTextFile(this.stateFilePath, serialized)) {
+      return false;
+    }
     // Mirror the notification settings (and current localized labels) into
     // notify.json so the running VPN extension applies any change live.
     this.writeNotifyConfigFile();
-    return saved;
+    return true;
   }
 
   private writeAtomicTextFile(path: string, serialized: string): boolean {
     const pending = `${path}.pending`;
     try {
-      if (!this.writeTextFile(pending, serialized) ||
-        fileIo.statSync(pending).size !== (serialized ? new util.TextEncoder().encodeInto(serialized).byteLength : 0)) {
-        return false;
+      if (this.writeTextFile(pending, serialized) &&
+        fileIo.statSync(pending).size === (serialized ? new util.TextEncoder().encodeInto(serialized).byteLength : 0)) {
+        fileIo.renameSync(pending, path);
+        return true;
       }
-      fileIo.renameSync(pending, path);
-      return true;
-    } catch (_) {
-      return false;
-    } finally {
-      try { fileIo.unlinkSync(pending); } catch (_) {}
-    }
+    } catch (_) {}
+    try { fileIo.unlinkSync(pending); } catch (_) {}
+    return false;
   }
 
   private async loadAppVersion(): Promise<void> {
@@ -6091,7 +6353,16 @@ struct Index {
   }
 
   private refreshAll(): void {
+    if (this.probePanelVisible && (this.probeOnNetworkChange || this.probeInput.length > 0)) {
+      this.checkProbeNetwork();
+      if (this.probeQueued && this.probeBatch === 0) {
+        void this.runProbe();
+      }
+    }
     this.touchUiWatch();
+    if (this.notifyConfigRetryAt > 0 && Date.now() >= this.notifyConfigRetryAt) {
+      this.writeNotifyConfigFile();
+    }
     this.refreshStatus();
     this.refreshQueryLog();
     this.refreshDebugLog();
@@ -6146,7 +6417,7 @@ struct Index {
   // automatically with exponential backoff instead of silently staying down
   // (e.g. after the system reclaimed the extension in the background).
   private checkAutoRestart(): void {
-    if (this.busy || this.stopping || this.autoRestarting || this.probingVpnPermission
+    if (this.busy || this.stopping || this.autoRestarting
       || this.launchStatusPending || this.showFirstRunDisclaimer) {
       return;
     }
@@ -6686,7 +6957,7 @@ struct Index {
     // Warn (and let the user decide) when no background keep-alive is enabled —
     // in either mode filtering can be killed once the app is backgrounded.
     // Watchdog restarts reuse the original consent and skip the dialog.
-    if (!auto && !(await this.confirmStartWithoutKeepAlive())) {
+    if (!auto && (!(await this.confirmStartWithoutKeepAlive()) || !this.canStartManually(false))) {
       return;
     }
     if (!auto) {
@@ -6729,7 +7000,9 @@ struct Index {
       if (!this.writeRuntimeRules(this.rulesText)) {
         throw new Error('Failed to write rules file');
       }
-      this.writeUpstreamFile();
+      if (!this.writeUpstreamFile()) {
+        throw new Error(this.tri('Could not save upstream DNS.', '无法保存上游 DNS。', '無法儲存上游 DNS。'));
+      }
       if (!this.writeAppSplitFile()) {
         throw new Error('Failed to write app split settings.');
       }
@@ -6802,48 +7075,46 @@ struct Index {
   }
 
   private async canEnableAutoStartFilter(): Promise<boolean> {
-    // DNS-proxy mode runs a local server with no VPN, so it needs no VPN
-    // authorization probe — enabling auto-start is always allowed there.
-    if (this.proxyModeEnabled) {
+    // Never stop a live VPN to check a permission it already has.
+    if (this.proxyModeEnabled || this.status.running) {
       return true;
     }
-    this.probingVpnPermission = true;
+    const probe: Want = {
+      bundleName: VPN_BUNDLE_NAME,
+      moduleName: VPN_MODULE_NAME,
+      abilityName: VPN_ABILITY_NAME,
+      parameters: { permissionProbe: true },
+    };
+    this.busy = true;
     try {
-      await vpnExtension.startVpnExtensionAbility(this.buildVpnWant());
+      await vpnExtension.startVpnExtensionAbility(probe);
       this.appendDebugLog('==/vpn_ui/auto_start_permission_granted/');
-      await vpnExtension.stopVpnExtensionAbility(this.buildVpnWant());
-      this.vpnDesiredRunning = false;
-      this.refreshAll();
+      await vpnExtension.stopVpnExtensionAbility(probe);
       return true;
     } catch (err) {
       const message = this.errorMessage(err);
       this.appendDebugLog(`==/vpn_ui/auto_start_permission_denied/ ${message}`);
       this.keepAliveStatusText = this.t('autoStartFilterPermissionDenied');
       this.errorText = message;
-      this.autoStartFilterEnabled = false;
-      this.savePersistState();
-      this.refreshAll();
       return false;
     } finally {
-      // Keep the guard up briefly after the probe: the extension's status pump
-      // can still report "running" for a tick or two while it shuts down, and
-      // the watchdog must not adopt that transient run.
-      setTimeout(() => {
-        this.probingVpnPermission = false;
-        this.vpnDesiredRunning = false;
-      }, 5000);
+      this.busy = false;
     }
   }
 
   private async onAutoStartFilterChange(enabled: boolean): Promise<void> {
-    if (!enabled) {
-      this.autoStartFilterEnabled = false;
-      this.savePersistState();
+    if (!this.canChangeFilterSettings() || enabled === this.autoStartFilterEnabled) {
       return;
     }
-    const granted: boolean = await this.canEnableAutoStartFilter();
-    this.autoStartFilterEnabled = granted;
-    this.savePersistState();
+    if (enabled && !(await this.canEnableAutoStartFilter())) {
+      return;
+    }
+    const previous = this.autoStartFilterEnabled;
+    this.autoStartFilterEnabled = enabled;
+    if (this.savePreference(() => { this.autoStartFilterEnabled = previous; })) {
+      // Changing the preference applies to the next launch only.
+      this.autoStartPending = false;
+    }
   }
 
   private async tryAutoStartFilterOnLaunch(): Promise<void> {
@@ -6851,11 +7122,13 @@ struct Index {
     // VPN. activeRunning() is mode-aware so we don't re-start something already up.
     // While the launch snapshot is unconfirmed, hold the decision (re-invoked by
     // the refresh ticks): starting now could double-start a live extension.
-    if (this.autoStartAttempted || !this.autoStartFilterEnabled || this.homeStarting() || this.activeRunning()
-      || this.launchStatusPending) {
+    if (!this.autoStartPending || this.showFirstRunDisclaimer || this.launchStatusPending || this.homeStarting()) {
       return;
     }
-    this.autoStartAttempted = true;
+    this.autoStartPending = false;
+    if (this.activeRunning() || this.stopping || this.busy) {
+      return;
+    }
     if (this.proxyModeEnabled) {
       await this.startDnsProxy();
     } else {
@@ -6873,6 +7146,7 @@ struct Index {
       return;
     }
 
+    this.autoStartPending = false;
     this.vpnDesiredRunning = false;  // user intent: stay down, no watchdog restart
     this.lastStartRequestAt = 0;  // close the start-settle window
     this.vpnStartTimedOut = false;
@@ -7000,13 +7274,13 @@ struct Index {
     const httpsOnlyChange: boolean = changed && !this.rulesDirty &&
       (merged.includes('|https://') || this.rulesText.includes('|https://')) &&
       withoutHTTPSURLRules(merged) === withoutHTTPSURLRules(this.rulesText);
-    const saved = this.savePersistState(true);
+    const saved = this.savePersistState();
     if (!saved || (changed && !this.writeRuntimeRules(merged))) {
       this.ruleProfiles = previous;
       // Recreate the switch too, so a failed save cannot leave it visually flipped.
-      this.ruleSaveFailures++;
+      this.listSaveFailures++;
       if (saved) {
-        this.savePersistState(true);
+        this.savePersistState();
       }
       this.errorText = this.t('saveRulesFailed');
       this.setConfigFeedback(this.errorText);
@@ -7121,21 +7395,27 @@ struct Index {
   }
 
   private async toggleAudioKeepAlive(enabled: boolean): Promise<void> {
+    const previous = this.audioKeepAliveEnabled;
     this.audioKeepAliveEnabled = enabled;
-    this.syncKeepAliveEnabledFlag();
-    this.savePersistState();
-    await this.syncLongTaskKeepAlive();
+    if (this.savePreference(() => { this.audioKeepAliveEnabled = previous; })) {
+      await this.syncLongTaskKeepAlive();
+    }
   }
 
   private async onDataTransferKeepAliveChange(enabled: boolean): Promise<void> {
+    const previous = this.dataTransferKeepAliveEnabled;
     this.dataTransferKeepAliveEnabled = enabled;
+    if (!this.savePreference(() => { this.dataTransferKeepAliveEnabled = previous; })) {
+      return;
+    }
     if (enabled) {
       // The progress live view is a notification; without permission the task
       // can't be kept alive, so ask up front.
       await this.ensureNotificationPermission();
+      if (!this.dataTransferKeepAliveEnabled) {
+        return;
+      }
     }
-    this.syncKeepAliveEnabledFlag();
-    this.savePersistState();
     await this.syncLongTaskKeepAlive();
   }
 
@@ -7297,6 +7577,10 @@ struct Index {
       const backgroundPermission: Permissions = 'ohos.permission.LOCATION_IN_BACKGROUND';
       if (!(await this.hasPermission(backgroundPermission))) {
         await atManager.requestPermissionsFromUser(this.getHostContext(), [backgroundPermission]);
+        if (!(await this.hasPermission(backgroundPermission))) {
+          this.keepAliveStatusText = this.t('locationPermissionRequired');
+          return false;
+        }
       }
       return true;
     } catch (_) {
@@ -7306,18 +7590,24 @@ struct Index {
   }
 
   private async onLocationKeepAliveChange(enabled: boolean): Promise<void> {
-    if (!enabled) {
-      this.locationKeepAliveEnabled = false;
-      this.syncKeepAliveEnabledFlag();
-      this.savePersistState();
-      await this.syncLongTaskKeepAlive();
+    if (this.requestingLocationPermission || enabled === this.locationKeepAliveEnabled) {
       return;
     }
-    const granted: boolean = await this.requestLocationPermissionForKeepAlive();
-    this.locationKeepAliveEnabled = granted;
-    this.syncKeepAliveEnabledFlag();
-    this.savePersistState();
-    await this.syncLongTaskKeepAlive();
+    if (enabled) {
+      this.requestingLocationPermission = true;
+      try {
+        if (!(await this.requestLocationPermissionForKeepAlive())) {
+          return;
+        }
+      } finally {
+        this.requestingLocationPermission = false;
+      }
+    }
+    const previous = this.locationKeepAliveEnabled;
+    this.locationKeepAliveEnabled = enabled;
+    if (this.savePreference(() => { this.locationKeepAliveEnabled = previous; })) {
+      await this.syncLongTaskKeepAlive();
+    }
   }
 
   private async startLongTaskKeepAlive(): Promise<void> {
@@ -7445,21 +7735,21 @@ struct Index {
   }
 
   private async syncLongTaskKeepAlive(): Promise<void> {
-    this.syncKeepAliveEnabledFlag();
-    this.savePersistState();
-    const modeList: Array<string> = this.keepAliveModeList();
-    if (modeList.length === 0) {
-      await this.stopLongTaskKeepAlive(false);
-      this.keepAliveStatusText = this.t('keepAliveOffStatus');
+    // A start/stop already in progress owns its continuous task.
+    if (this.busy || this.stopping) {
       return;
     }
-    if (!this.status.running) {
+    this.busy = true;
+    try {
       await this.stopLongTaskKeepAlive(false);
-      this.keepAliveStatusText = this.keepAliveModeSummary(false);
-      return;
+      if (this.keepAliveModeList().length === 0 || !this.activeRunning()) {
+        this.keepAliveStatusText = this.keepAliveModeSummary(false);
+        return;
+      }
+      await this.startLongTaskKeepAlive();
+    } finally {
+      this.busy = false;
     }
-    await this.stopLongTaskKeepAlive(false);
-    await this.startLongTaskKeepAlive();
   }
 
   private openLicensePage(): void {
@@ -7494,21 +7784,12 @@ struct Index {
     vpnDir: string, workDir: string): string {
     const yamlQuote = (value: string): string => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 
-    const upstreams: string[] = [];
-    for (const raw of upstreamSource.split(/[\s,;\n]+/)) {
-      const ip: string = raw.trim();
-      if (ip.length > 0 && !upstreams.includes(ip)) {
-        upstreams.push(ip);
-      }
-    }
-    if (upstreams.length === 0) {
-      upstreams.push(DEFAULT_UPSTREAM_DNS_IP);
-    }
+    const upstreams = effectiveResolvers(upstreamSource, true);
     const upstreamLines: string = upstreams.map((u: string) => `    - ${yamlQuote(u)}`).join('\n');
     // bootstrap_dns must be plain IPs — it is what resolves DoH/DoT hostnames.
     // Feeding it a DoH URL would deadlock the bootstrap, so keep only IP upstreams
     // and fall back to the default resolver when every upstream is encrypted.
-    const bootstrapIps: string[] = upstreams.filter((u: string) => this.isValidUpstreamIp(u));
+    const bootstrapIps: string[] = upstreams.filter((u: string) => plainResolver(u));
     if (bootstrapIps.length === 0) {
       bootstrapIps.push(DEFAULT_UPSTREAM_DNS_IP);
     }
@@ -7617,6 +7898,13 @@ struct Index {
     });
   }
 
+  private canStartManually(proxy: boolean): boolean {
+    // While the dialog was open, a watchdog restart or a settings import may
+    // have changed the selected service. Discard a stale confirmation.
+    return proxy === this.proxyModeEnabled && !this.busy && !this.stopping && !this.autoRestarting &&
+      !this.launchStatusPending && !this.homeStarting() && !this.status.running && !(proxy && this.dnsProxyRunning);
+  }
+
   private async startDnsProxy(auto: boolean = false): Promise<void> {
     if (this.busy) {
       return;
@@ -7636,7 +7924,7 @@ struct Index {
     // No VPN extension keeps this process alive in DNS-proxy mode, so a
     // continuous task must. Warn (and let the user decide) when none is enabled.
     // Watchdog restarts reuse the original consent and skip the dialog.
-    if (!auto && !(await this.confirmStartWithoutKeepAlive())) {
+    if (!auto && (!(await this.confirmStartWithoutKeepAlive()) || !this.canStartManually(true))) {
       return;
     }
     if (!auto) {
@@ -7657,11 +7945,7 @@ struct Index {
       this.appendDebugLog(`==/vpn_ui/dns_proxy_upstream/ auto=${this.upstreamAutoEnabled} upstream=${upstreamSource.replace(/\n/g, ',')}`);
       // The lightweight native engine only speaks plain Do53, so strip any
       // encrypted/advanced entries before handing the list to it.
-      const liteUpstreams: string[] = this.splitUpstreamEntries(upstreamSource)
-        .filter((e: string) => this.isValidUpstreamIp(e));
-      const upstream: string = liteUpstreams.length > 0
-        ? liteUpstreams.join('\n')
-        : DEFAULT_UPSTREAM_DNS_IP;
+      const upstream = effectiveResolvers(upstreamSource, false).join('\n');
       // Auto-skip busy ports: probe from the configured port upward for a free
       // loopback TCP port, so a port conflict doesn't fail the start. Full mode
       // also needs a free panel port (distinct from the DNS port).
@@ -7770,6 +8054,7 @@ struct Index {
     if (this.busy) {
       return;
     }
+    this.autoStartPending = false;
     this.dnsProxyDesiredRunning = false;  // user intent: stay down, no watchdog restart
     this.lastStartRequestAt = 0;  // close the start-settle window
     this.busy = true;
@@ -8386,30 +8671,30 @@ struct Index {
 
   private queryActionBadgeTextTone(action: string): string {
     if (action === 'blocked') {
-      return this.isDarkModeActive() ? '#FFF8FA' : '#1F1315';
+      return this.isDarkModeActive() ? '#FFBBC5' : '#982A40';
     }
-    return this.isDarkModeActive() ? '#F8FFFC' : '#162016';
+    return this.isDarkModeActive() ? '#88E4C0' : '#15654A';
   }
 
   private queryActionBadgeSurfaceTone(action: string): string {
     if (action === 'blocked') {
-      return this.isDarkModeActive() ? '#FF7D96' : '#FFD6D6';
+      return this.isDarkModeActive() ? '#462737' : '#FFEEF1';
     }
-    return this.isDarkModeActive() ? '#49D89B' : '#C8F3D3';
+    return this.isDarkModeActive() ? '#183C36' : '#E5F8EF';
   }
 
   private queryActionBadgeBorderTone(action: string): string {
     if (action === 'blocked') {
-      return this.isDarkModeActive() ? '#FFD7E540' : '#F4B7C1';
+      return this.isDarkModeActive() ? '#6B394D' : '#F5D2D9';
     }
-    return this.isDarkModeActive() ? '#D6FFE966' : '#A7E2BD';
+    return this.isDarkModeActive() ? '#285C50' : '#C2E8D8';
   }
 
   private queryActionBadgeShadowTone(action: string): string {
     if (action === 'blocked') {
-      return this.isDarkModeActive() ? '#C63F8A3D' : '#F0A8B766';
+      return '#12B53751';
     }
-    return this.isDarkModeActive() ? '#21B97852' : '#8ED8AE66';
+    return '#1215654A';
   }
 
   private formatQueryTimestamp(ts: number): string {
@@ -8651,7 +8936,7 @@ struct Index {
       Toggle({ type: ToggleType.Switch, isOn: s.enabled })
         .selectedColor(this.actionTone())
         .onChange((value: boolean) => {
-          this.toggleFilterSubscription(s.id, value);
+          this.toggleFilterSubscription(s.url, value);
         })
       Button('···')
         .width(28)
@@ -9822,7 +10107,8 @@ struct Index {
   private configTitleMenu(): Array<HdsNavigationMenuItemOptions> {
     return [{
       content: {
-        icon: new SymbolGlyphModifier($r(this.showImportMenu ? 'sys.symbol.xmark' : 'sys.symbol.plus')),
+        icon: new SymbolGlyphModifier($r(this.showImportMenu ? 'sys.symbol.xmark' : 'sys.symbol.plus'))
+          .fontColor([this.primaryTextColor()]),
         label: this.configOnlineTab ? this.tri('Add subscription', '添加订阅', '新增訂閱') : this.t('quickImport'),
         action: () => {
           this.showImportMenu = !this.showImportMenu;
@@ -9837,7 +10123,7 @@ struct Index {
   private appSplitTitleMenu(): Array<HdsNavigationMenuItemOptions> {
     return [{
       content: {
-        icon: new SymbolGlyphModifier($r('sys.symbol.plus')),
+        icon: new SymbolGlyphModifier($r('sys.symbol.plus')).fontColor([this.primaryTextColor()]),
         label: this.t('appSplitAddTitle'),
         action: () => {
           this.openAppSplitAddSheet();
@@ -9849,10 +10135,26 @@ struct Index {
   // Opaque backdrop prevents the tab root from showing during navigation.
   @Builder
   private PageBackdrop() {
-    Column() {}
-      .width('100%')
-      .height('100%')
-      .linearGradient({ angle: 155, colors: [[this.canvasTone(), 0], [this.paletteColors().canvasEnd, 1]] })
+    Stack() {
+      this.PageGlow(0)
+      this.PageGlow(1)
+    }
+    .width('100%')
+    .height('100%')
+    .linearGradient({ angle: 155, colors: [[this.canvasTone(), 0], [this.paletteColors().canvasEnd, 1]] })
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
+  private PageGlow(side: number) {
+    Column().width('100%').height('100%')
+      .radialGradient({ center: [side === 0 ? '4%' : '96%', '0%'], radius: 385,
+        colors: [[this.glowColor(side, this.isDarkModeActive() ? '23' : 'AB'), 0], [this.glowColor(side, '00'), 1]] })
+  }
+
+  private glowColor(side: number, alpha: string): string {
+    return paletteAlpha(side === 1 && this.paletteId === DEFAULT_SHIELD_PALETTE ? '#A5E5F6' :
+      shieldPalette(this.paletteId).swatches[side], alpha);
   }
 
   // Each tab is its own HdsNavigation so the immersive title bar tracks that
@@ -9981,12 +10283,24 @@ struct Index {
     return `${label} · ${this.t('appSplitCount', this.appSplitEnabledBundles().length)}`;
   }
 
-  private onAppSplitChanged(): void {
-    this.appSplitList = normalizeAppSplitList(this.appSplitList);
-    this.savePersistState();
+  private saveAppSplitSelection(mode: AppSplitMode, list: AppSplitEntry[]): boolean {
+    const previousMode = this.appSplitMode;
+    const previousList = this.appSplitList;
     const previous: string = this.lastAppSplitFileContent;
-    if (this.writeAppSplitFile() && previous !== this.lastAppSplitFileContent &&
-      this.status.running && !this.proxyModeEnabled) {
+    this.appSplitMode = mode;
+    this.appSplitList = normalizeAppSplitList(list);
+    const persisted = this.savePersistState();
+    if (!persisted || !this.writeAppSplitFile()) {
+      this.appSplitMode = previousMode;
+      this.appSplitList = previousList;
+      this.listSaveFailures++;
+      if (persisted) {
+        this.savePersistState();
+      }
+      this.showPreferenceSaveError();
+      return false;
+    }
+    if (previous !== this.lastAppSplitFileContent && this.status.running && !this.proxyModeEnabled) {
       // The running extension picks the file up within a second and rebuilds
       // the tun (a brief network blip), so no manual restart is needed.
       try {
@@ -9994,6 +10308,7 @@ struct Index {
       } catch (_) {
       }
     }
+    return true;
   }
 
   // Mirror the effective per-app settings without rewriting an unchanged file.
@@ -10035,10 +10350,10 @@ struct Index {
       this.appSplitDnsAllowlist = parsed.join('\n');
     }
     this.appSplitDnsAllowlistEnabled = enabled;
-    if (!this.savePersistState(true) || !this.writeAppSplitFile()) {
+    if (!this.savePersistState() || !this.writeAppSplitFile()) {
       this.appSplitDnsAllowlist = domains;
       this.appSplitDnsAllowlistEnabled = wasEnabled;
-      this.savePersistState(true);
+      this.savePersistState();
       this.appSplitDnsAllowlistError = this.tri('Could not save the DNS allowlist.', '无法保存 DNS 白名单。',
         '無法儲存 DNS 允許清單。');
       return;
@@ -10065,10 +10380,10 @@ struct Index {
     }
     this.appTunnelRules = rules;
     this.appTunnelEnabled = enabled;
-    if (!this.savePersistState(true) || !this.writeAppSplitFile()) {
+    if (!this.savePersistState() || !this.writeAppSplitFile()) {
       this.appTunnelRules = previousRules;
       this.appTunnelEnabled = previousEnabled;
-      this.savePersistState(true);
+      this.savePersistState();
       this.appTunnelRulesError = this.tri('Could not save the tunnel settings.', '无法保存全量 VPN 设置。',
         '無法儲存全量 VPN 設定。');
       this.ensurePromptAction()?.showToast({ message: this.appTunnelRulesError });
@@ -10190,10 +10505,10 @@ struct Index {
     const previousEnabled = this.httpsPathsEnabled;
     this.httpsPaths = domains;
     this.httpsPathsEnabled = enabled;
-    if (!this.savePersistState(true) || !this.writeAppSplitFile()) {
+    if (!this.savePersistState() || !this.writeAppSplitFile()) {
       this.httpsPaths = previousRules;
       this.httpsPathsEnabled = previousEnabled;
-      this.savePersistState(true);
+      this.savePersistState();
       this.httpsPathsFeedback = this.tri('Could not save HTTPS settings.', '无法保存 HTTPS 设置。', '無法儲存 HTTPS 設定。');
       return false;
     }
@@ -10226,19 +10541,17 @@ struct Index {
     if (this.appSplitMode === mode) {
       return;
     }
-    this.appSplitMode = mode;
-    this.onAppSplitChanged();
+    this.saveAppSplitSelection(mode, this.appSplitList);
   }
 
   private setAppSplitEntryEnabled(bundle: string, enabled: boolean): void {
-    this.appSplitList = this.appSplitList.map((e: AppSplitEntry): AppSplitEntry =>
+    const list = this.appSplitList.map((e: AppSplitEntry): AppSplitEntry =>
       e.bundle === bundle ? { bundle: e.bundle, name: e.name, enabled: enabled } : e);
-    this.onAppSplitChanged();
+    this.saveAppSplitSelection(this.appSplitMode, list);
   }
 
   private removeAppSplitEntry(bundle: string): void {
-    this.appSplitList = this.appSplitList.filter((e: AppSplitEntry) => e.bundle !== bundle);
-    this.onAppSplitChanged();
+    this.saveAppSplitSelection(this.appSplitMode, this.appSplitList.filter((e: AppSplitEntry) => e.bundle !== bundle));
   }
 
   private appChoicesTitle(): string {
@@ -10334,14 +10647,14 @@ struct Index {
       if (!this.saveHTTPSPaths(this.choicesHTTPS)) {
         this.appSplitList = before;
         this.appSplitMode = mode;
-        this.savePersistState(true);
+        this.savePersistState();
         this.choicesFeedback = this.httpsPathsFeedback;
         return;
       }
-    } else if (!this.savePersistState(true) || !this.writeAppSplitFile()) {
+    } else if (!this.savePersistState() || !this.writeAppSplitFile()) {
       this.appSplitList = before;
       this.appSplitMode = mode;
-      this.savePersistState(true);
+      this.savePersistState();
       this.choicesFeedback = this.tri('Could not save app selection.', '无法保存应用列表。', '無法儲存應用程式清單。');
       return;
     }
@@ -10446,13 +10759,11 @@ struct Index {
       return;
     }
     const entry: AppSplitEntry = { bundle: bundle, name: this.appSplitNameInput.trim(), enabled: true };
-    this.appSplitList = this.appSplitList.concat([entry]);
     // Adding the first app while still "off" almost always means "bypass it".
-    if (this.appSplitMode === 'off') {
-      this.appSplitMode = 'bypass';
+    const mode: AppSplitMode = this.appSplitMode === 'off' ? 'bypass' : this.appSplitMode;
+    if (this.saveAppSplitSelection(mode, this.appSplitList.concat([entry]))) {
+      this.showAppSplitAddSheet = false;
     }
-    this.onAppSplitChanged();
-    this.showAppSplitAddSheet = false;
   }
 
   @Builder
@@ -10839,7 +11150,7 @@ struct Index {
         } else {
           ForEach(this.appSplitList, (e: AppSplitEntry) => {
             this.AppSplitRow(e)
-          }, (e: AppSplitEntry) => `${e.bundle}:${e.enabled}:${e.name}`)
+          }, (e: AppSplitEntry) => `${e.bundle}:${e.enabled}:${e.name}:${this.listSaveFailures}`)
         }
 
         if (!this.proxyModeEnabled && this.appSplitMode === 'only') {
@@ -11008,7 +11319,6 @@ struct Index {
       }
       this.currentTab = index;
       this.meStack.clear(false);
-      this.savePersistState();
     })
   }
 
@@ -11034,25 +11344,25 @@ struct Index {
     Row() {
       Button(this.t('modeVpn'))
         .layoutWeight(1)
-        .height(34)
-        .fontSize(13)
+        .height(32)
+        .fontSize(this.windowWidthVp < 370 || this.language === 'en' ? 11 : 13).padding({ left: 2, right: 2 })
         .fontWeight(this.proxyModeEnabled ? FontWeight.Normal : FontWeight.Bold)
         .fontColor(this.proxyModeEnabled ? this.secondaryTextColor() : this.selectedChipTextTone())
-        .backgroundColor(this.proxyModeEnabled ? Color.Transparent : this.selectedChipSurfaceTone())
+        .backgroundColor(this.proxyModeEnabled ? Color.Transparent : this.cardSurfaceTone())
         .borderRadius(9)
-        .enabled(!this.status.running && !this.dnsProxyRunning && !this.busy && !this.stopping)
+        .enabled(this.canSwitchNetworkMode())
         .onClick(() => {
           this.setNetworkProxyMode(false);
         })
       Button(this.t('modeDnsProxy'))
         .layoutWeight(1)
-        .height(34)
-        .fontSize(13)
+        .height(32)
+        .fontSize(this.windowWidthVp < 370 || this.language === 'en' ? 11 : 13).padding({ left: 2, right: 2 })
         .fontWeight(this.proxyModeEnabled ? FontWeight.Bold : FontWeight.Normal)
         .fontColor(this.proxyModeEnabled ? this.selectedChipTextTone() : this.secondaryTextColor())
-        .backgroundColor(this.proxyModeEnabled ? this.selectedChipSurfaceTone() : Color.Transparent)
+        .backgroundColor(this.proxyModeEnabled ? this.cardSurfaceTone() : Color.Transparent)
         .borderRadius(9)
-        .enabled(!this.status.running && !this.dnsProxyRunning && !this.busy && !this.stopping)
+        .enabled(this.canSwitchNetworkMode())
         .onClick(() => {
           this.setNetworkProxyMode(true);
         })
@@ -11061,13 +11371,13 @@ struct Index {
     .padding(3)
     .backgroundColor(this.coolNeutralChipSurfaceTone())
     .borderRadius(12)
-    .border({ width: 1, color: this.cardBorderTone() })
+    .border({ width: 0.5, color: this.cardBorderTone() })
     .alignSelf(ItemAlign.Center)
   }
 
   @Builder
   private HomeActions() {
-    Flex({ direction: this.useWideMe() ? FlexDirection.Row : FlexDirection.Column,
+    Flex({ direction: FlexDirection.Row,
       justifyContent: FlexAlign.Center, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(10) } }) {
       Button(this.stopping
         ? this.tri('Stopping…', '停止中…', '停止中…')
@@ -11076,13 +11386,12 @@ struct Index {
             ? (this.dnsProxyRunning ? this.t('dnsProxyStop') : this.t('dnsProxyStart'))
             : (this.status.running ? this.t('stopFilter') : this.t('startFilter')))))
         .enabled(!this.busy && !this.stopping && !this.homeStarting())
-        .width(this.useWideMe() ? 152 : '100%')
-        .height(this.useWideMe() ? 44 : 48)
-        .fontSize(14)
-        .fontWeight(FontWeight.Medium)
-        .backgroundColor(this.busy || this.stopping || this.homeStarting() ? this.chipSurfaceTone() : this.actionTone())
-        .fontColor((this.busy || this.stopping || this.homeStarting()) ? this.secondaryTextColor() : '#FFFFFF')
-        .borderRadius(16)
+        .width(this.useWideMe() ? 180 : (this.activeRunning() && this.canChangeFilterSettings() ? '50%' : '100%'))
+        .height(46)
+        .fontSize(15).fontWeight(FontWeight.Bold)
+        .backgroundColor(Color.White)
+        .fontColor(this.activeRunning() ? '#086754' : this.actionTone())
+        .borderRadius(15)
         .shadow({ radius: 10, color: paletteAlpha(this.actionTone(), '26') })
         .onClick(() => {
           if (this.proxyModeEnabled) {
@@ -11108,14 +11417,13 @@ struct Index {
           }
         })
 
-      if (this.activeRunning() && !this.busy && !this.stopping) {
+      if (this.activeRunning() && this.canChangeFilterSettings()) {
         Button(this.t('restartFilter'))
-          .width(this.useWideMe() ? 132 : '100%')
+          .width(this.useWideMe() ? 150 : '46%')
           .height(44)
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor(this.softPanelTone())
-          .fontColor(this.primaryTextColor())
+          .fontSize(15).fontWeight(FontWeight.Medium)
+          .backgroundColor('#22FFFFFF')
+          .fontColor(Color.White)
           .borderRadius(14)
           .border({ width: 1, color: this.cardBorderTone() })
           .onClick(() => this.restartActiveFilter())
@@ -11125,13 +11433,49 @@ struct Index {
   }
 
   @Builder
+  private RequestMetric(label: string, value: string, tint: string, open: () => void) {
+    Column({ space: 4 }) {
+      Row({ space: 5 }) {
+        Circle({ width: 6, height: 6 }).fill(tint)
+        Text(label).fontSize(12).minFontSize(9).maxFontSize(12).maxLines(1).fontColor(this.secondaryTextColor())
+      }
+      Text(value).fontSize(20).minFontSize(11).maxFontSize(20).maxLines(1)
+        .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
+        .fontWeight(FontWeight.Bold).fontColor(this.primaryTextColor())
+    }
+    .alignItems(HorizontalAlign.Start).layoutWeight(1).padding({ left: 5, right: 2, top: 2, bottom: 2 })
+    .onClick(open)
+  }
+
+  @Builder
+  private RequestMetrics(dns: boolean) {
+    Row({ space: 10 }) {
+      this.RequestMetric(this.t('allowedTag'), this.formatCount(dns ? this.displayAllowed() : this.networkActivityCount(false)),
+        this.accentGreenTone(), () => {
+          if (dns) { this.openDnsSheetWithFilter('allowed'); } else { this.openRequestHistory('allowed'); }
+        })
+      Divider().vertical(true).height(30).color(this.cardBorderTone())
+      this.RequestMetric(this.t('blockedTag'), this.formatCount(dns ? this.displayBlocked() : this.networkActivityCount(true)),
+        this.isDarkModeActive() ? '#FF91A0' : '#E25472', () => {
+          if (dns) { this.openDnsSheetWithFilter('blocked'); } else { this.openRequestHistory('blocked'); }
+        })
+      Divider().vertical(true).height(30).color(this.cardBorderTone())
+      this.RequestMetric(this.tri('Traffic', '流量', '流量'), dns ? this.formatBytes(this.querySummary.totalDnsBytes) :
+        this.networkTraffic, this.accentBlueTone(), () => {
+          if (dns) { this.openDnsSheetWithFilter('all'); } else { this.openRequestHistory(); }
+        })
+    }
+    .width('100%')
+  }
+
+  @Builder
   private DnsRequestsCard() {
     Column({ space: 10 }) {
       Row({ space: 10 }) {
-        this.MeLinkIcon($r('sys.symbol.worldclock'))
+        this.MeLinkIcon($r('sys.symbol.worldclock'), ME_PAGE_SYNC)
         Column({ space: 3 }) {
           Text(this.t('recentDnsRequests'))
-            .fontSize(18)
+            .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.primaryTextColor())
           Text(this.tri(`${this.querySummary.total} requests`, `共 ${this.querySummary.total} 条`, `共 ${this.querySummary.total} 筆`))
@@ -11148,31 +11492,18 @@ struct Index {
       .alignItems(VerticalAlign.Center)
       .onClick(() => this.openDnsSheetWithFilter('all'))
 
-      Row({ space: 8 }) {
-        Row() {
-          this.RequestActivityBadge(false, 'dns')
-        }
-        .onClick(() => this.openDnsSheetWithFilter('allowed'))
-        Row() {
-          this.RequestActivityBadge(true, 'dns')
-        }
-        .onClick(() => this.openDnsSheetWithFilter('blocked'))
+      this.RequestMetrics(true)
+      if (this.querySummary.totalDnsBytes > 0) {
+        Text(`${this.t('requestBytes')}  ${this.formatBytes(this.querySummary.requestBytes)}    ·    ${this.t('responseBytes')}  ${this.formatBytes(this.querySummary.responseBytes)}`)
+          .fontSize(12).fontColor(this.secondaryTextColor()).width('100%')
+          .onClick(() => this.openDnsSheetWithFilter('all'))
       }
-      .width('100%')
-
-      Text(`${this.t('dnsTraffic')}: ${this.formatBytes(this.querySummary.totalDnsBytes)} (${this.t('requestBytes')} ${this.formatBytes(this.querySummary.requestBytes)} / ${this.t('responseBytes')} ${this.formatBytes(this.querySummary.responseBytes)})`)
-        .fontSize(12)
-        .fontColor(this.mutedTextColor())
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-        .onClick(() => this.openDnsSheetWithFilter('all'))
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding(18)
+    .padding(16)
     .backgroundColor(this.cardSurfaceTone())
-    .borderRadius(20)
+    .borderRadius(22)
     .shadow({ radius: 14, color: this.cardShadowTone() })
   }
 
@@ -11185,7 +11516,7 @@ struct Index {
     this.getUIContext().showAlertDialog({
       title: this.httpsProxyTitle(),
       message: this.tri(
-        'Go to Me → Protection settings → Network routing. Switch to VPN mode and enable Full VPN, then choose an app under Per-app routing → Only proxy and enable HTTPS proxy.',
+        'Go to Me → Protection → Network routing. Switch to VPN mode and enable Full VPN, then choose an app under Per-app routing → Only proxy and enable HTTPS proxy.',
         '在「我的 → 防护设置 → 网络接管」切到 VPN 模式并开启全量 VPN，再进入「分应用代理 → 仅代理」，选择应用后开启代理 HTTPS。',
         '在「我的 → 防護設定 → 網路接管」切到 VPN 模式並開啟全量 VPN，再進入「分應用代理 → 僅代理」，選擇應用程式後開啟代理 HTTPS。'),
       buttons: [
@@ -11200,7 +11531,6 @@ struct Index {
             if (pages[pages.length - 1] !== page) {
               this.meStack.pushPathByName(page, null);
             }
-            this.savePersistState();
           }
         }
       ]
@@ -11433,12 +11763,12 @@ struct Index {
 
   @Builder
   private NetworkActivityCard() {
-    Column({ space: 12 }) {
+    Column({ space: 10 }) {
       Row({ space: 10 }) {
         this.MeLinkIcon($r('sys.symbol.lock_shield'))
         Column({ space: 3 }) {
           Text(this.networkActivityTitle())
-            .fontSize(18)
+            .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.primaryTextColor())
           Text(this.requestHistoryFailed ? this.tri('History unavailable', '历史读取失败', '歷史讀取失敗') :
@@ -11457,19 +11787,7 @@ struct Index {
       }
       .width('100%')
       .onClick(() => this.openRequestHistory())
-      Row({ space: 8 }) {
-        Row() { this.RequestActivityBadge(false, 'network') }
-          .onClick(() => this.openRequestHistory('allowed'))
-        Row() { this.RequestActivityBadge(true, 'network') }
-          .onClick(() => this.openRequestHistory('blocked'))
-        Blank()
-        Text(`${this.tri('Traffic', '流量', '流量')} ${this.networkTraffic}`)
-          .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.selectedChipTextTone())
-          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-          .backgroundColor(this.coolChipSurfaceTone()).borderRadius(10)
-      }
-      .width('100%')
-      .onClick(() => this.openRequestHistory())
+      this.RequestMetrics(false)
       Row({ space: 8 }) {
         if (this.recentNetworkRequests.length > 0) {
           Text(this.recentNetworkRequests[0].method)
@@ -11478,9 +11796,11 @@ struct Index {
             .fontSize(13).fontColor(this.primaryTextColor()).layoutWeight(1).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
+          Text(this.httpsProxyTitle()).fontSize(12).fontColor(this.secondaryTextColor())
           Blank()
         }
-        Button(this.httpsProxyConfigured() ? this.tri('HTTPS on', 'HTTPS 代理已开启', 'HTTPS 代理已開啟') :
+        Button(this.recentNetworkRequests.length === 0 ? (this.httpsProxyConfigured() ? this.tri('On  ›', '已开启  ›', '已開啟  ›') :
+          this.tri('Off  ›', '已关闭  ›', '已關閉  ›')) : this.httpsProxyConfigured() ? this.tri('HTTPS on', 'HTTPS 代理已开启', 'HTTPS 代理已開啟') :
           this.tri('HTTPS off', 'HTTPS 代理已关闭', 'HTTPS 代理已關閉'))
           .height(32)
           .fontSize(12)
@@ -11495,8 +11815,8 @@ struct Index {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding(18)
-    .borderRadius(20)
+    .padding(16)
+    .borderRadius(22)
     .backgroundColor(this.cardSurfaceTone())
     .shadow({ radius: 14, color: this.cardShadowTone() })
     .bindSheet(this.showNetworkActivity, this.NetworkActivitySheet(), {
@@ -11512,24 +11832,21 @@ struct Index {
     Column({ space: 12 }) {
       Row() {
         Text(this.t('domainLeaderboard'))
-          .fontSize(18)
+          .fontSize(16)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.primaryTextColor())
         Blank()
-        Text(this.t('clickToExpand'))
+        Text(this.domainPreviewStats().length === 0 ? this.tri('No requests yet', '暂无请求', '尚無請求') : this.t('clickToExpand'))
           .fontSize(13)
-          .fontColor(this.accentBlueTone())
+          .fontColor(this.domainPreviewStats().length === 0 ? this.secondaryTextColor() : this.accentBlueTone())
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([this.secondaryTextColor()])
+          .margin({ left: 6 })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      Column({ space: 10 }) {
-        if (this.domainPreviewStats().length === 0) {
-          Text(this.t('noDnsLogsHint'))
-            .fontSize(13)
-            .fontColor(this.secondaryTextColor())
-            .width('100%')
-        } else {
+      if (this.domainPreviewStats().length > 0) {
+        Column({ space: 10 }) {
           ForEach(this.domainPreviewStats(), (item: DomainQueryStats, index: number) => {
             Column({ space: 6 }) {
               Row({ space: 10 }) {
@@ -11572,13 +11889,12 @@ struct Index {
             .backgroundColor(this.sheetSecondarySurfaceTone())
             .borderRadius(14)
           }, (item: DomainQueryStats) => `${item.domain}_${item.total}_${item.totalDnsBytes}`)
-        }
+        }.width('100%')
       }
-      .width('100%')
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding(18)
+    .padding(16)
     .backgroundColor(this.cardSurfaceTone())
     .borderRadius(20)
     .shadow({ radius: 14, color: this.cardShadowTone() })
@@ -11596,6 +11912,19 @@ struct Index {
     })
   }
 
+  private engineModeOptions(): MenuElement[] {
+    return [
+      {
+        value: this.tri('Lite engine', '轻量引擎', '輕量引擎'),
+        action: () => this.setEngineFullMode(false)
+      },
+      {
+        value: this.tri('Full engine', '完整引擎', '完整引擎'),
+        action: () => this.setEngineFullMode(true)
+      }
+    ];
+  }
+
   @Builder
   private EngineModePicker(height: number) {
     Button(this.engineModeLabel() + ' ▾')
@@ -11606,105 +11935,52 @@ struct Index {
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
       .fontColor(this.selectedChipTextTone())
-      .backgroundColor(this.coolNeutralChipSurfaceTone())
-      .borderRadius(8)
+      .backgroundColor(this.selectedChipSurfaceTone())
+      .borderRadius(12)
       .border({ width: 1, color: this.cardBorderTone() })
-      .bindMenu([
-        {
-          value: this.tri('Lite engine', '轻量引擎', '輕量引擎'),
-          action: () => this.setEngineFullMode(false)
-        },
-        {
-          value: this.tri('Full engine', '完整引擎', '完整引擎'),
-          action: () => this.setEngineFullMode(true)
-        }
-      ])
+      .bindMenu(this.engineModeOptions())
   }
 
   @Builder
   private HomeTab() {
     Scroll(this.homeScroller) {
-      Column({ space: 16 }) {
-        // ===== Brand Hero: status at a glance + one primary action =====
-        Column({ space: 18 }) {
-          Row() {
-            // The app name now lives in the immersive title bar.
-            Text(this.t('filterStatus'))
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.secondaryTextColor())
-            Blank()
-            Row({ space: 10 }) {
-              this.EngineModePicker(30)
-              Row({ space: 6 }) {
-                Column() {}
-                  .width(7)
-                  .height(7)
-                  .borderRadius(4)
-                  .backgroundColor(this.activeRunning() ? this.accentGreenTone() : this.mutedTextColor())
-                Text(this.activeRunning() ? this.t('active') : this.t('idle'))
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.activeRunning() ? this.accentGreenTone() : this.secondaryTextColor())
+      Column({ space: 13 }) {
+        Column() {
+          Column({ space: 14 }) {
+            Row({ space: 6 }) {
+              Column({ space: 7 }) {
+                Row({ space: 6 }) {
+                  Circle({ width: 7, height: 7 }).fill(this.activeRunning() ? '#92F9CC' : '#D7E6FF')
+                  Text(this.t('filterStatus')).fontSize(12).fontWeight(FontWeight.Medium).fontColor('#E6FFFFFF')
+                }
+                Text(this.stopping ? this.t('stopping') : this.activeRunning() ? this.t('running') :
+                  (this.homeStarting() ? this.t('startingStatus') : this.t('stopped')))
+                  .fontSize(28).minFontSize(19).maxFontSize(28).maxLines(2)
+                  .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
+                  .fontWeight(FontWeight.Bold).fontColor(Color.White)
+                Text(this.activeRunning()
+                  ? (this.proxyModeEnabled ? this.tri('Filtering DNS queries sent to the addresses below.',
+                    '正在过滤发往下方地址的 DNS 请求。', '正在過濾發往下方位址的 DNS 請求。') : this.t('runningHint'))
+                  : (this.homeStarting() ? this.homeStartingHint() : this.homeStoppedHint()))
+                  .fontSize(13).lineHeight(19).fontColor('#EFFFFFFF')
               }
-              .padding({ left: 9, right: 12, top: 5, bottom: 5 })
-              .backgroundColor(this.activeRunning() ? this.softGreenTone() : this.coolNeutralChipSurfaceTone())
-              .border({ width: 1, color: this.cardBorderTone() })
-              .borderRadius(12)
-              .alignItems(VerticalAlign.Center)
+              .layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Image($r('app.media.shield_glass'))
+                .width(this.windowWidthVp < 360 ? 83 : 110).aspectRatio(1)
+                .objectFit(ImageFit.Contain).accessibilityLevel('no')
             }
-            .alignItems(VerticalAlign.Center)
+            .width('100%')
+            this.HomeActions()
           }
           .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          this.NetworkModeControl()
-
-          Column({ space: 10 }) {
-            Stack() {
-              Text(this.activeRunning() ? '✓' : '◈')
-                .fontSize(40)
-                .fontWeight(FontWeight.Bold)
-                .fontColor('#FFFFFF')
-            }
-            .width(78)
-            .height(78)
-            .borderRadius(39)
-            .shadow({ radius: 18, color: this.activeRunning() ? '#5910B981' : '#590099CC', offsetX: 0, offsetY: 6 })
-            .linearGradient({
-              angle: 135,
-              colors: this.activeRunning()
-                ? (this.isDarkModeActive()
-                    ? [['#10997D', 0.0], ['#047D5F', 1.0]]
-                    : [['#25BA8C', 0.0], ['#07936B', 1.0]])
-                : (this.isDarkModeActive()
-                    ? [['#06B6D4', 0.0], ['#0891B2', 1.0]]
-                    : [['#00D9FF', 0.0], ['#0099CC', 1.0]])
-            })
-
-            Text(this.activeRunning()
-              ? this.t('running')
-              : (this.homeStarting() ? this.t('startingStatus') : this.t('stopped')))
-              .fontSize(23)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.primaryTextColor())
-            Text(this.activeRunning()
-              ? (this.proxyModeEnabled ? this.tri('Filtering DNS queries sent to the addresses below.',
-                '正在过滤发往下方地址的 DNS 请求。', '正在過濾發往下方位址的 DNS 請求。') : this.t('runningHint'))
-              : (this.homeStarting() ? this.homeStartingHint() : this.homeStoppedHint()))
-              .fontSize(13)
-              .lineHeight(19)
-              .fontColor(this.secondaryTextColor())
-              .textAlign(TextAlign.Center)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding({ left: 20, right: 16, top: 15, bottom: 18 })
+          .background(this.MeCardArt(this.activeRunning()))
+          .clip(true)
+          Row({ space: 10 }) {
+            Column() { this.NetworkModeControl() }.layoutWeight(1)
+            this.EngineModePicker(38)
           }
-          .width('100%')
-          .alignItems(HorizontalAlign.Center)
-          .margin({ top: 4, bottom: 4 })
-
-          this.HomeActions()
-
+          .width('100%').padding({ left: 14, right: 14, top: 12, bottom: 12 })
           // DNS-proxy mode: show the local DNS address (TCP + UDP) + active engine
           // so the user can point their proxy app's DNS upstream at it.
           if (this.proxyModeEnabled) {
@@ -11720,16 +11996,12 @@ struct Index {
               // duplicated here.
             }
             .width('100%')
-            .alignItems(HorizontalAlign.Start)
+            .alignItems(HorizontalAlign.Start).padding({ left: 18, right: 18, bottom: 16 })
           }
         }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .padding(22)
+        .width('100%').borderRadius(25).clip(true)
         .backgroundColor(this.cardSurfaceTone())
-        .borderRadius(26)
-        .border({ width: 1, color: this.cardBorderTone() })
-        .shadow({ radius: 18, color: this.cardShadowTone() })
+        .shadow({ radius: 18, color: this.selectedShadowTone(), offsetY: 5 })
 
         this.NetworkActivityCard()
 
@@ -11772,10 +12044,10 @@ struct Index {
   private ConfigSegment(online: boolean, title: string) {
     Button(title)
       .layoutWeight(1)
-      .height(36)
-      .fontColor(this.configOnlineTab === online ? this.selectedChipTextTone() : this.secondaryTextColor())
-      .backgroundColor(this.configOnlineTab === online ? this.cardSurfaceTone() : Color.Transparent)
-      .borderRadius(9)
+      .height(38).fontSize(14).fontWeight(FontWeight.Medium)
+      .fontColor(this.configOnlineTab === online ? Color.White : this.secondaryTextColor())
+      .backgroundColor(this.configOnlineTab === online ? this.actionTone() : Color.Transparent)
+      .borderRadius(12)
       .onClick(() => {
         this.configOnlineTab = online;
         this.showImportMenu = false;
@@ -11844,10 +12116,78 @@ struct Index {
   }
 
   @Builder
+  private BuiltInCard(profile: RuleProfile) {
+    Column({ space: 11 }) {
+      Row() {
+        this.MeLinkIcon(profile.id === CUSTOM_ALLOW_RULE_PROFILE_ID ? $r('sys.symbol.checkmark_circle') :
+          $r('sys.symbol.minus_circle'), profile.id)
+        Blank()
+        Toggle({ type: ToggleType.Switch, isOn: profile.enabled })
+          .selectedColor(this.actionTone()).accessibilityText(profile.name)
+          .onChange((value: boolean) => this.toggleRuleProfileEnabled(profile.id, value))
+      }.width('100%')
+      Column({ space: 5 }) {
+        Text(profile.name).fontSize(16).fontWeight(FontWeight.Bold).fontColor(this.primaryTextColor())
+          .minFontSize(12).maxFontSize(16).maxLines(2)
+        Row({ space: 5 }) {
+          Text(this.ruleProfileCountText(profile)).fontSize(13).fontColor(this.secondaryTextColor())
+            .layoutWeight(1)
+          SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(16).fontColor([this.accentBlueTone()])
+        }.width('100%')
+      }
+      .alignItems(HorizontalAlign.Start).width('100%')
+      .accessibilityText(this.t('editRule') + ' ' + profile.name)
+      .onClick(() => this.openRuleEditor(profile.id))
+    }
+    .width('100%').padding(15).borderRadius(20)
+    .backgroundColor(this.cardSurfaceTone())
+    .linearGradient({ angle: 142, colors: [[paletteAlpha(this.iconTint(profile.id), '16'), 0], ['#00FFFFFF', 0.72]] })
+    .border({ width: 0.6, color: paletteAlpha(this.iconTint(profile.id), '25') })
+    .shadow({ radius: 12, color: this.cardShadowTone(), offsetY: 3 })
+  }
+
+  @Builder
+  private EmptyRuleSource(online: boolean) {
+    Column({ space: 10 }) {
+      Stack() {
+        Column().width(44).height(44).borderRadius(14)
+          .backgroundColor(this.selectedChipSurfaceTone()).rotate({ angle: -14 }).translate({ x: -5, y: -3 })
+        Stack() {
+          SymbolGlyph(online ? $r('sys.symbol.link') : $r('sys.symbol.doc_text'))
+            .fontSize(24).fontColor([this.accentBlueTone()])
+        }
+        .width(44).height(44).borderRadius(14).backgroundColor(this.cardSurfaceTone())
+        .border({ width: 1, color: this.selectedChipSurfaceTone() })
+        .shadow({ radius: 9, color: this.selectedShadowTone(), offsetY: 3 })
+      }.height(54)
+      Text(online ? this.tri('No subscriptions yet', '还没有在线订阅', '還沒有線上訂閱') :
+        this.tri('No imported rules', '还没有导入的规则', '還沒有匯入的規則'))
+        .fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor())
+      Text(online ? this.tri('Add a link to a rule list.', '通过订阅链接添加在线规则', '透過訂閱連結新增線上規則') :
+        this.tri('Select one or more local rule files.', '支持一次导入多个本地规则文件', '支援一次匯入多個本機規則檔案'))
+        .fontSize(12).fontColor(this.secondaryTextColor()).textAlign(TextAlign.Center)
+      Button(online ? this.tri('Add subscription', '添加订阅', '新增訂閱') : this.t('importFile'))
+        .height(38).fontSize(14).fontColor(Color.White).backgroundColor(this.actionTone())
+        .borderRadius(13).padding({ left: 23, right: 23 }).margin({ top: 4 })
+        .onClick(() => {
+          if (online) {
+            this.showImportMenu = true;
+            this.configScroller.scrollEdge(Edge.Top);
+          } else {
+            this.importRulesFile().catch((err: BusinessError) => { this.errorText = this.errorMessage(err); });
+          }
+        })
+    }
+    .width('100%').padding({ top: 18, bottom: 22, left: 15, right: 15 })
+    .backgroundColor(this.cardSurfaceTone()).borderRadius(22)
+    .shadow({ radius: 12, color: this.cardShadowTone(), offsetY: 3 })
+  }
+
+  @Builder
   private RuleProfileCard(profile: RuleProfile) {
     Row({ space: 8 }) {
       Row({ space: 8 }) {
-        this.MeLinkIcon($r('sys.symbol.doc_text'))
+        this.MeLinkIcon($r('sys.symbol.doc_text'), profile.id)
         Column({ space: 3 }) {
           Text(profile.name)
             .fontSize(15)
@@ -11873,16 +12213,6 @@ struct Index {
         .accessibilityText(profile.name)
         .onChange((value: boolean) => this.toggleRuleProfileEnabled(profile.id, value))
 
-      if (profile.builtIn) {
-        Button(this.t('editRule'))
-          .width(48)
-          .height(44)
-          .padding(0)
-          .fontSize(12)
-          .fontColor(this.accentBlueTone())
-          .backgroundColor(Color.Transparent)
-          .onClick(() => this.openRuleEditor(profile.id))
-      } else {
         Button('···')
           .width(48)
           .height(44)
@@ -11895,25 +12225,29 @@ struct Index {
             { value: this.t('editRule'), action: () => this.openRuleEditor(profile.id) },
             { value: this.t('deleteRule'), action: () => this.confirmDeleteRuleProfile(profile.id) }
           ])
-      }
     }
     .width('100%')
     .constraintSize({ minHeight: 72 })
-    .padding(10)
+    .padding({ left: 15, right: 10, top: 10, bottom: 10 })
     .backgroundColor(this.cardSurfaceTone())
-    .borderRadius(13)
-    .border({ width: 1, color: this.cardBorderTone() })
+    .borderRadius(19)
+    .shadow({ radius: 12, color: this.cardShadowTone(), offsetY: 3 })
   }
 
   @Builder
   private RuleProfileGrid(builtIn: boolean) {
-    GridRow(CONFIG_GRID) {
+    GridRow({ columns: builtIn ? (this.windowWidthVp < 338 ? 1 : 2) : CONFIG_GRID.columns,
+      gutter: CONFIG_GRID.gutter, breakpoints: CONFIG_GRID.breakpoints }) {
       ForEach(builtIn ?
         this.ruleProfiles.filter((profile: RuleProfile) => profile.id === CUSTOM_ALLOW_RULE_PROFILE_ID)
           .concat(this.ruleProfiles.filter((profile: RuleProfile) => profile.id === CUSTOM_BLOCK_RULE_PROFILE_ID)) :
         this.ruleProfiles.filter((profile: RuleProfile) => !profile.builtIn), (profile: RuleProfile) => {
         GridCol() {
-          this.RuleProfileCard(profile)
+          if (builtIn) {
+            this.BuiltInCard(profile)
+          } else {
+            this.RuleProfileCard(profile)
+          }
         }
       }, (profile: RuleProfile) => this.ruleProfileRenderKey(profile))
     }
@@ -11939,24 +12273,7 @@ struct Index {
       if (this.ruleProfiles.some((profile: RuleProfile) => !profile.builtIn)) {
         this.RuleProfileGrid(false)
       } else {
-        Row({ space: 8 }) {
-          this.MeLinkIcon($r('sys.symbol.doc_text'))
-          Text(this.tri('No imported rules', '还没有导入的规则', '還沒有匯入的規則'))
-            .fontSize(13)
-            .fontColor(this.secondaryTextColor())
-            .layoutWeight(1)
-          this.ConfigAction(this.t('importFile'), () => {
-            this.importRulesFile().catch((err: BusinessError) => {
-              this.errorText = this.errorMessage(err);
-            });
-          })
-        }
-        .width('100%')
-        .constraintSize({ maxWidth: 430 })
-        .padding(10)
-        .backgroundColor(this.cardSurfaceTone())
-        .borderRadius(13)
-        .border({ width: 1, color: this.cardBorderTone() })
+        this.EmptyRuleSource(false)
       }
     }
     .width('100%')
@@ -11979,30 +12296,14 @@ struct Index {
       }
       .width('100%')
       if (this.filterSubscriptions.length === 0) {
-        Row({ space: 8 }) {
-          this.MeLinkIcon($r('sys.symbol.link'))
-          Text(this.tri('No subscriptions yet', '还没有在线订阅', '還沒有線上訂閱'))
-            .fontSize(13)
-            .fontColor(this.secondaryTextColor())
-            .layoutWeight(1)
-          this.ConfigAction(this.tri('Add', '添加', '新增'), () => {
-            this.showImportMenu = true;
-            this.configScroller.scrollEdge(Edge.Top);
-          })
-        }
-        .width('100%')
-        .constraintSize({ maxWidth: 430 })
-        .padding(10)
-        .backgroundColor(this.cardSurfaceTone())
-        .borderRadius(13)
-        .border({ width: 1, color: this.cardBorderTone() })
+        this.EmptyRuleSource(true)
       } else {
         GridRow(CONFIG_GRID) {
           ForEach(this.mySubscriptionsToShow(), (s: FilterSubscription) => {
             GridCol() {
               this.MySubscriptionRow(s)
             }
-          }, (s: FilterSubscription) => JSON.stringify(s))
+          }, (s: FilterSubscription) => `${JSON.stringify(s)}:${this.listSaveFailures}`)
         }
         .width('100%')
         if (this.filterSubscriptions.length > 4) {
@@ -12026,10 +12327,10 @@ struct Index {
           this.ConfigSegment(true, this.tri('Online subscriptions', '在线订阅', '線上訂閱'))
         }
         .width('100%')
-        .constraintSize({ maxWidth: 380 })
+        .constraintSize({ maxWidth: 480 })
         .padding(4)
-        .backgroundColor(this.softPanelTone())
-        .borderRadius(13)
+        .backgroundColor(this.cardSurfaceTone())
+        .borderRadius(16)
         .border({ width: 1, color: this.cardBorderTone() })
 
         if (this.configFeedbackText.length > 0) {
@@ -12159,6 +12460,8 @@ struct Index {
       case ME_PAGE_DIAGNOSTICS: return this.tri('Logs & diagnostics', '日志与诊断', '日誌與診斷');
       case ME_PAGE_SYNC: return this.tri('Sync & backup', '同步与备份', '同步與備份');
       case ME_PAGE_RECOMMENDATIONS: return this.tri('Recommended apps', '应用推荐', '應用推薦');
+      case ME_ACTION_APPTEST: return this.tri('Join beta', '加入邀请测试', '加入邀請測試');
+      case ME_ACTION_FEEDBACK: return this.tri('Feedback', '问题反馈', '問題回饋');
       case ME_PAGE_ABOUT: return this.tri('About Home Cloud Shield', '关于栖云盾', '關於棲雲盾');
       case ME_PAGE_NETWORK: return this.tri('Network routing', '网络接管', '網路接管');
       case ME_PAGE_DNS: return this.tri('DNS resolution', 'DNS 解析', 'DNS 解析');
@@ -12169,73 +12472,49 @@ struct Index {
 
   @Builder
   private MeLink(p: MeLinkParam) {
-    if (p.tile) {
-      Column({ space: 6 }) {
-        Row() {
-          this.MeLinkIcon(p.icon)
-          Blank()
-          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([this.secondaryTextColor()])
+    Row({ space: 12 }) {
+      this.MeLinkIcon(p.icon, p.name)
+      Column({ space: 3 }) {
+        Text(this.mePageTitle(p.name))
+          .fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor())
+        if (p.description) {
+          Text(p.description).fontSize(12).fontColor(this.secondaryTextColor())
         }
-        .width('100%')
-        this.MeLinkLabel(p)
       }
-      .layoutWeight(1)
-      .padding(12)
       .alignItems(HorizontalAlign.Start)
-      .backgroundColor(this.cardSurfaceTone())
-      .borderRadius(16)
-      .border({ width: 1, color: this.cardBorderTone() })
-      .onClick(() => this.openMeLink(p))
-    } else {
-      Row({ space: 10 }) {
-        this.MeLinkIcon(p.icon)
-        Column() {
-          this.MeLinkLabel(p)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([this.secondaryTextColor()])
-      }
-      .width('100%')
-      .constraintSize({ minHeight: 56 })
-      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-      .onClick(() => this.openMeLink(p))
+      .layoutWeight(1)
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([this.mutedTextColor()])
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 56 })
+    .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+    .onClick(() => this.meStack.pushPathByName(p.name, null))
+  }
+
+  private iconTint(name: string): string {
+    switch (name) {
+      case ME_PAGE_BACKGROUND: return this.isDarkModeActive() ? '#FFC282' : '#B56419';
+      case ME_PAGE_DIAGNOSTICS:
+      case ME_PAGE_RECOMMENDATIONS: return this.isDarkModeActive() ? '#C7ACFF' : '#7851BE';
+      case ME_PAGE_SYNC:
+      case ME_ACTION_FEEDBACK: return this.isDarkModeActive() ? '#68D7CA' : '#098278';
+      case CUSTOM_ALLOW_RULE_PROFILE_ID: return this.isDarkModeActive() ? '#88E4C0' : '#167555';
+      case CUSTOM_BLOCK_RULE_PROFILE_ID: return this.isDarkModeActive() ? '#FFBBC5' : '#B63B53';
+      default: return this.selectedChipTextTone();
     }
   }
 
-  private openMeLink(p: MeLinkParam): void {
-    this.meStack.pushPathByName(p.name, null);
-  }
-
   @Builder
-  private MeLinkIcon(icon: Resource) {
+  private MeLinkIcon(icon: Resource, name: string = '') {
     Stack() {
-      SymbolGlyph(icon).fontSize(17).fontColor([this.selectedChipTextTone()])
+      SymbolGlyph(icon).fontSize(18).fontColor([this.iconTint(name)])
     }
-    .width(32)
-    .height(32)
-    .backgroundColor(this.selectedChipSurfaceTone())
-    .borderRadius(9)
-  }
-
-  @Builder
-  private MeLinkLabel(p: MeLinkParam) {
-    Column({ space: 3 }) {
-      Text(this.mePageTitle(p.name))
-        .fontSize(14)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.primaryTextColor())
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-      if (p.description) {
-        Text(p.description)
-          .fontSize(11)
-          .fontColor(this.secondaryTextColor())
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-    }
-    .alignItems(HorizontalAlign.Start)
+    .width(34)
+    .height(34)
+    .linearGradient({ angle: 140, colors: [[paletteAlpha(this.iconTint(name), '12'), 0],
+      [paletteAlpha(this.iconTint(name), '29'), 1]] })
+    .border({ width: 0.5, color: paletteAlpha(this.iconTint(name), '26') })
+    .borderRadius(11)
   }
 
   private meThemeLabel(): string {
@@ -12244,84 +12523,212 @@ struct Index {
   }
 
   @Builder
+  private MeFeature(name: string, icon: Resource) {
+    Column({ space: 5 }) {
+      Row({ space: 6 }) {
+        SymbolGlyph(icon).fontSize(17).fontColor([Color.White])
+        Text(name === ME_PAGE_PROTECTION ? this.tri('Protection', '防护设置', '防護設定') :
+          this.tri('Theme', '外观', '外觀'))
+          .fontSize(15).minFontSize(12).maxFontSize(15).maxLines(2)
+          .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
+          .fontWeight(FontWeight.Medium).fontColor(Color.White)
+          .layoutWeight(1)
+      }
+      .width('100%')
+      Text(name === ME_PAGE_PROTECTION ?
+        (this.proxyModeEnabled ? this.tri('DNS', 'DNS 代理', 'DNS 代理') : 'VPN') + ' · ' + this.engineModeLabel() :
+          this.meThemeLabel())
+        .fontSize(12).fontColor(Color.White)
+    }
+    .width('48.5%')
+    .alignItems(HorizontalAlign.Start)
+    .padding({ top: 11, bottom: 11, left: 12, right: 12 })
+    .backgroundColor('#1AFFFFFF')
+    .borderRadius(15)
+    .border({ width: 0.6, color: '#40FFFFFF' })
+    .onClick(() => this.meStack.pushPathByName(name, null))
+  }
+
+  @Builder
+  private MeCardArt(active: boolean = false) {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Column().width('100%').height('100%')
+        .radialGradient({ center: ['97%', '4%'], radius: 235,
+          colors: [[active ? '#8D3BCFB0' : this.paletteId === DEFAULT_SHIELD_PALETTE ? '#880AC9EE' :
+            paletteAlpha(shieldPalette(this.paletteId).swatches[1], '55'), 0], ['#00FFFFFF', 1]] })
+      ForEach([0, 1, 2, 3, 4, 5], (i: number) => {
+        Ellipse({ width: 324 + i * 24, height: 148 + i * 13 })
+          .fill(Color.Transparent).stroke('#26FFFFFF').strokeWidth(0.8)
+          .rotate({ angle: -35 }).translate({ x: 171 + i * 12, y: -142 - i * 6 })
+      })
+    }
+    .width('100%').height('100%')
+    .linearGradient({ angle: 116, colors: [[active ? '#075E57' : paletteAlpha('#0E155A', '59'), 0],
+      [active ? '#097969' : this.actionTone(), 0.64], [active ? '#08766B' : '#18000000', 1]] })
+    .backgroundColor(active ? '#086F62' : this.actionTone())
+    .hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
   private MeTop() {
-    Column({ space: 10 }) {
-      Row({ space: 11 }) {
+    Column({ space: 16 }) {
+      Row({ space: 12 }) {
         Image($r('app.media.foreground'))
-          .width(44)
-          .height(44)
+          .width(50).height(50)
           .objectFit(ImageFit.Contain)
           .backgroundColor(Color.White)
-          .borderRadius(12)
-        Column({ space: 3 }) {
-          Text(this.t('appTitle')).fontSize(17).fontWeight(FontWeight.Bold).fontColor(this.primaryTextColor())
+          .borderRadius(16)
+        Column({ space: 4 }) {
+          Text(this.t('appTitle')).fontSize(20).minFontSize(15).maxFontSize(20).maxLines(2)
+            .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
+            .fontWeight(FontWeight.Bold).fontColor(Color.White)
           Text(this.useWideMe()
             ? this.tri('On-device DNS protection', '本地 DNS 防护', '本機 DNS 防護')
             : this.tri('Version ', '版本 ', '版本 ') + this.appVersionName)
-            .fontSize(12).fontColor(this.secondaryTextColor())
+            .fontSize(12).fontColor('#EBFFFFFF')
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
         if (!this.useWideMe()) {
-          Text(this.tri('About ›', '关于 ›', '關於 ›'))
-            .fontSize(12).fontColor(this.selectedChipTextTone())
-            .padding({ left: 9, right: 9, top: 6, bottom: 6 })
-            .borderRadius(8)
-            .backgroundColor(this.selectedChipSurfaceTone())
+          Row({ space: 4 }) {
+            Text(this.tri('About', '关于', '關於')).fontSize(13).fontColor(this.selectedChipTextTone())
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(10).fontColor([this.selectedChipTextTone()])
+          }
+          .padding({ left: 12, right: 10, top: 7, bottom: 7 })
+          .borderRadius(20)
+          .backgroundColor(this.cardSurfaceTone())
         }
       }
       .width('100%')
-      .padding(12)
-      .backgroundColor(this.elevatedSurfaceTone())
-      .border({ width: 1, color: this.cardBorderTone() })
-      .borderRadius(16)
+      .padding({ left: 5, right: 5 })
       .onClick(() => {
         if (!this.useWideMe()) {
           this.meStack.pushPathByName(ME_PAGE_ABOUT, null);
         }
       })
-
-      Row({ space: 10 }) {
-        this.MeLink({ name: ME_PAGE_PROTECTION, icon: $r('sys.symbol.gearshape'), tile: true,
-          description: (this.proxyModeEnabled ? this.t('modeDnsProxy') : this.t('modeVpn')) + ' · ' + this.engineModeLabel() })
-        this.MeLink({ name: ME_PAGE_PREFERENCES, icon: $r('sys.symbol.sun_max'), tile: true,
-          description: this.meThemeLabel() })
+      Flex({ alignItems: ItemAlign.Stretch, justifyContent: FlexAlign.SpaceBetween }) {
+        this.MeFeature(ME_PAGE_PROTECTION, $r('sys.symbol.lock_shield'))
+        this.MeFeature(ME_PAGE_PREFERENCES, $r('sys.symbol.sun_max'))
       }
       .width('100%')
     }
     .width('100%')
+    .padding({ left: 14, right: 14, top: 20, bottom: 14 })
+    .background(this.MeCardArt())
+    .borderRadius(24)
+    .clip(true)
+    .shadow({ radius: 16, color: this.selectedShadowTone(), offsetY: 5 })
   }
 
   @Builder
   private MeLanguagePicker() {
-    Row({ space: 10 }) {
+    Row({ space: 12 }) {
       this.MeLinkIcon($r('sys.symbol.translation'))
       Text(this.tri('Language', '语言', '語言'))
         .layoutWeight(1)
-        .fontSize(14)
+        .fontSize(15)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.primaryTextColor())
-      Button(this.t(this.language === 'en' ? 'langEn' :
-        (this.language === 'zhHant' ? 'langZhHant' : 'langZhHans')) + ' ▾')
-        .constraintSize({ minWidth: 86 })
-        .height(36)
-        .padding({ left: 11, right: 11 })
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.selectedChipTextTone())
-        .backgroundColor(this.coolNeutralChipSurfaceTone())
-        .borderRadius(8)
-        .border({ width: 1, color: this.cardBorderTone() })
-        .bindMenu([
-          { value: this.t('langZhHans'), action: () => this.setLanguage('zhHans') },
-          { value: this.t('langEn'), action: () => this.setLanguage('en') },
-          { value: this.t('langZhHant'), action: () => this.setLanguage('zhHant') }
-        ])
+      Text(this.t(this.language === 'en' ? 'langEn' :
+        (this.language === 'zhHant' ? 'langZhHant' : 'langZhHans')))
+        .fontSize(13).fontColor(this.secondaryTextColor())
+      SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(13).fontColor([this.mutedTextColor()])
     }
     .width('100%')
     .constraintSize({ minHeight: 56 })
-    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-    .alignItems(VerticalAlign.Center)
+    .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+    .bindMenu([
+      { value: this.t('langZhHans'), action: () => this.setLanguage('zhHans') },
+      { value: this.t('langEn'), action: () => this.setLanguage('en') },
+      { value: this.t('langZhHant'), action: () => this.setLanguage('zhHant') }
+    ])
+  }
+
+  private async copyWebLink(url: string): Promise<void> {
+    const copied = await this.copyText(url);
+    try {
+      this.ensurePromptAction()?.showToast({ message: copied
+        ? this.tri('Link copied', '链接已复制', '連結已複製')
+        : this.tri('Could not copy link', '复制链接失败', '複製連結失敗') });
+    } catch (_) {
+    }
+  }
+
+  // An external ability can hide this page before startAbility resolves.
+  private showPendingLinkNotice(): void {
+    if (!this.pageVisible || !this.pendingLinkNotice) {
+      return;
+    }
+    const show = this.pendingLinkNotice;
+    this.pendingLinkNotice = undefined;
+    try {
+      show();
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Link dialog unavailable: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  private async openWebLink(url: string): Promise<void> {
+    try {
+      if (this.pageVisible) {
+        await this.getHostContext().openLink(url, { appLinkingOnly: false, hideFailureTipDialog: true });
+        return;
+      }
+    } catch (_) {
+      // Offer the original URL even when there is no browser.
+    }
+    this.pendingLinkNotice = () => {
+      this.getUIContext().showAlertDialog({
+        title: this.tri('Could not open link', '无法打开链接', '無法開啟連結'),
+        message: url,
+        buttons: [
+          { value: this.tri('Cancel', '取消', '取消'), action: () => {} },
+          { value: this.tri('Copy link', '复制链接', '複製連結'), action: () => { void this.copyWebLink(url); } }
+        ]
+      });
+    };
+    this.showPendingLinkNotice();
+  }
+
+  private async openAppTestInvite(): Promise<void> {
+    let canOpen = true;
+    try {
+      canOpen = bundleManager.canOpenLink(APPTEST_DEEP_LINK);
+    } catch (_) {
+      // Try the link directly if the system cannot query its handler.
+    }
+    if (canOpen) {
+      try {
+        await this.getHostContext().startAbility({
+          action: 'ohos.want.action.viewData',
+          entities: ['entity.system.browsable'],
+          uri: APPTEST_DEEP_LINK
+        });
+        return;
+      } catch (_) {
+      }
+    }
+
+    if (!this.pageVisible) {
+      return;
+    }
+    try {
+      await this.getHostContext().startAbility({ action: 'ohos.want.action.appdetail', uri: APPTEST_STORE_URI });
+    } catch (_) {
+      await this.openWebLink(APPTEST_INVITE_URL);
+      return;
+    }
+    this.pendingLinkNotice = () => this.getUIContext().showAlertDialog({
+      title: this.mePageTitle(ME_ACTION_APPTEST),
+      message: this.tri('After installing AppTest, return here and tap “Join beta” again.',
+        '安装 AppTest 后，回到这里再次点击「加入邀请测试」。', '安裝 AppTest 後，回到這裡再次點按「加入邀請測試」。'),
+      buttons: [
+        { value: this.tri('Copy invite link', '复制邀请链接', '複製邀請連結'),
+          action: () => { void this.copyWebLink(APPTEST_INVITE_URL); } },
+        { value: this.tri('Got it', '知道了', '知道了'), action: () => {} }
+      ]
+    });
+    this.showPendingLinkNotice();
   }
 
   private async openRecommendedApp(bundle: string): Promise<void> {
@@ -12329,23 +12736,20 @@ struct Index {
     try {
       await this.getHostContext().startAbility({ action: 'ohos.want.action.appdetail', uri: `store://${url}` });
     } catch (_) {
-      try {
-        await this.getHostContext().openLink(`https://${url}`);
-      } catch (_) {
-        try {
-          this.ensurePromptAction()?.showToast({ message: this.tri('Could not open AppGallery.',
-            '无法打开应用市场。', '無法開啟應用程式商店。') });
-        } catch (_) {
-        }
-      }
+      await this.openWebLink(`https://${url}`);
     }
   }
 
   @Builder
-  private RecommendationRow(icon: Resource, name: string, bundle: string) {
+  private RecommendationRow(icon: Resource, name: string, description: string, bundle: string) {
     Row({ space: 14 }) {
       Image(icon).width(48).height(48).borderRadius(13).objectFit(ImageFit.Contain)
-      Text(name).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor()).layoutWeight(1)
+      Column({ space: 4 }) {
+        Text(name).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor())
+        Text(description).fontSize(13).fontColor(this.secondaryTextColor())
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
       SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.secondaryTextColor()])
     }
     .width('100%').padding({ top: 16, bottom: 16 })
@@ -12355,36 +12759,82 @@ struct Index {
   @Builder
   private AppRecommendations() {
     Column() {
-      this.RecommendationRow($r('app.media.recommend_sonawave'), this.tri('SonaWave', '听澜盒', '聽瀾盒'), 'com.tlntin.sonawave')
+      this.RecommendationRow($r('app.media.recommend_sonawave'), this.tri('SonaWave', '听澜盒', '聽瀾盒'),
+        this.tri('Play music and audiobooks from your device, NAS or cloud storage.',
+          '听本地、NAS 和网盘的音乐与有声书', '聆聽本機、NAS 和雲端的音樂與有聲書'), 'com.tlntin.sonawave')
       Divider().color(this.cardBorderTone())
-      this.RecommendationRow($r('app.media.recommend_frp'), this.tri('frp Assistant', 'frp 助手', 'frp 助手'), 'com.tlntin.frp')
+      this.RecommendationRow($r('app.media.recommend_frp'), this.tri('frp Assistant', 'frp 助手', 'frp 助手'),
+        this.tri('Manage frp tunnels and view live logs.',
+          '管理 frp 内网穿透配置，查看实时日志', '管理 frp 內網穿透設定，查看即時日誌'), 'com.tlntin.frp')
       Divider().color(this.cardBorderTone())
-      this.RecommendationRow($r('app.media.recommend_home_cloud_box'), this.tri('Home Cloud Box', '栖云盒', '棲雲盒'), 'com.tlntin.homecloudbox')
+      this.RecommendationRow($r('app.media.recommend_home_cloud_box'), this.tri('Home Cloud Box', '栖云盒', '棲雲盒'),
+        this.tri('Monitor and control smart home devices with Home Assistant.',
+          '用 Home Assistant 控制智能家居', '用 Home Assistant 控制智慧家居'), 'com.tlntin.homecloudbox')
     }
     .padding({ left: 20, right: 20, top: 4, bottom: 4 })
     .width('100%').backgroundColor(this.cardSurfaceTone()).borderRadius(24)
   }
 
   @Builder
+  private MeDivider() {
+    Row() {
+      Divider().color(this.cardBorderTone()).strokeWidth(0.6)
+    }
+    .width('100%').padding({ left: 62, right: 16 })
+  }
+
+  @Builder
   private MeManagement() {
     Column() {
       this.MeLanguagePicker()
-      Divider().color(this.cardBorderTone())
+      this.MeDivider()
       this.MeLink({ name: ME_PAGE_BACKGROUND, icon: $r('sys.symbol.bell'),
         description: this.tri('Auto-start, keep-alive and notifications', '自动启动、保活与通知频率', '自動啟動、背景保活與通知頻率') })
-      Divider().color(this.cardBorderTone())
+      this.MeDivider()
       this.MeLink({ name: ME_PAGE_DIAGNOSTICS, icon: $r('sys.symbol.doc_text'),
         description: this.logRetentionDays + this.tri(' days', ' 天', ' 天') + ' · ' + this.logMaxSizeMb + ' MB' })
-      Divider().color(this.cardBorderTone())
-      this.MeLink({ name: ME_PAGE_SYNC, icon: $r('sys.symbol.arrow_clockwise'),
+      this.MeDivider()
+      this.MeLink({ name: ME_PAGE_SYNC, icon: $r('sys.symbol.arrow_2_circlepath'),
         description: this.tri('Device sync, JSON import and export', '设备同步、JSON 导入与导出', '裝置同步、JSON 匯入與匯出') })
-      Divider().color(this.cardBorderTone())
-      this.MeLink({ name: ME_PAGE_RECOMMENDATIONS, icon: $r('sys.symbol.square_grid_2x2') })
     }
     .width('100%')
+    .padding({ top: 4, bottom: 4 })
     .backgroundColor(this.cardSurfaceTone())
-    .borderRadius(16)
-    .border({ width: 1, color: this.cardBorderTone() })
+    .borderRadius(22)
+    .shadow({ radius: 14, color: this.cardShadowTone(), offsetY: 4 })
+  }
+
+  @Builder
+  private MeShortcut(name: string, icon: Resource, action: () => void) {
+    Column({ space: 8 }) {
+      SymbolGlyph(icon).fontSize(25).fontColor([this.iconTint(name)])
+      Text(name === ME_PAGE_RECOMMENDATIONS ? this.tri('More apps', '应用推荐', '應用推薦') : this.mePageTitle(name))
+        .fontSize(13).fontWeight(FontWeight.Medium)
+        .fontColor(this.primaryTextColor()).textAlign(TextAlign.Center)
+    }
+    .layoutWeight(1)
+    .padding({ top: 14, bottom: 14, left: 3, right: 3 })
+    .onClick(action)
+  }
+
+  @Builder
+  private MeShortcuts() {
+    Row() {
+      this.MeShortcut(ME_ACTION_APPTEST, $r('sys.symbol.arrow_up_circle'),
+        () => { void this.openAppTestInvite(); })
+      Divider().vertical(true).height(30).margin({ top: 24 }).color(this.cardBorderTone())
+      this.MeShortcut(ME_ACTION_FEEDBACK, $r('sys.symbol.ellipsis_bubble'),
+        () => { void this.openWebLink(`${PROJECT_URL}/issues`); })
+      Divider().vertical(true).height(30).margin({ top: 24 }).color(this.cardBorderTone())
+      this.MeShortcut(ME_PAGE_RECOMMENDATIONS, $r('sys.symbol.square_grid_2x2'),
+        () => this.meStack.pushPathByName(ME_PAGE_RECOMMENDATIONS, null))
+    }
+    .alignItems(VerticalAlign.Top)
+    .width('100%')
+    .padding({ left: 6, right: 6 })
+    .backgroundColor(this.cardSurfaceTone())
+    .borderRadius(22)
+    .shadow({ radius: 14, color: this.cardShadowTone(), offsetY: 4 })
   }
 
   private useMeColumns(): boolean {
@@ -12394,10 +12844,13 @@ struct Index {
   @Builder
   private MeTab() {
     Scroll(this.meScroller) {
-      Column({ space: 12 }) {
+      Column({ space: 16 }) {
         if (this.useMeColumns()) {
           Row({ space: 14 }) {
-            Column() { this.MeTop() }.layoutWeight(1)
+            Column({ space: 14 }) {
+              this.MeTop()
+              this.MeShortcuts()
+            }.layoutWeight(1)
             Column() { this.MeManagement() }.layoutWeight(1)
           }
           .alignItems(VerticalAlign.Top)
@@ -12405,6 +12858,7 @@ struct Index {
         } else {
           this.MeTop()
           this.MeManagement()
+          this.MeShortcuts()
         }
         if (this.useWideMe()) {
           this.MeAbout()
@@ -12445,6 +12899,8 @@ struct Index {
     .onClick(() => {
       if (action === 'license') {
         this.openLicensePage();
+      } else if (action === 'source') {
+        void this.openWebLink(PROJECT_URL);
       } else if (action === 'disclaimer') {
         this.showDisclaimerSheet = true;
       }
@@ -12459,6 +12915,7 @@ struct Index {
       }
       Flex({ direction: this.useMeColumns() ? FlexDirection.Row : FlexDirection.Column, space: { main: LengthMetrics.vp(8) } }) {
         this.MeAboutItem(this.tri('Version', '应用版本', '應用版本'), this.appVersionName)
+        this.MeAboutItem(this.tri('Source code', '项目源码', '專案原始碼'), 'GitHub · Tlntin/home-cloud-shield', 'source')
         this.MeAboutItem(this.t('openSource'), 'GPL-3.0-only', 'license')
         this.MeAboutItem(this.tri('Disclaimer', '免责声明', '免責聲明'),
           this.tri('DNS requests are processed on this device.', 'DNS 请求在本机处理', 'DNS 請求在本機處理'), 'disclaimer')
@@ -12722,6 +13179,7 @@ struct Index {
         this.SettingsIconText({ glyph: '⚡', iconBg: this.isDarkModeActive() ? '#22324A' : '#EEF3FA', iconFg: '#2B5B95',
           title: this.t('autoStartFilter'), desc: this.t('autoStartFilterHint') })
         Toggle({ type: ToggleType.Switch, isOn: this.autoStartFilterEnabled })
+          .enabled(this.canChangeFilterSettings())
           .onChange((value: boolean) => {
             this.onAutoStartFilterChange(value).catch((err: BusinessError) => {
               this.errorText = this.errorMessage(err);
@@ -12743,6 +13201,7 @@ struct Index {
           this.SettingsIconText({ glyph: '♪', iconBg: this.isDarkModeActive() ? '#22324A' : '#EEF8F2', iconFg: '#179160',
             title: this.t('audioKeepAlive'), desc: this.t('audioKeepAliveHint') })
           Toggle({ type: ToggleType.Switch, isOn: this.audioKeepAliveEnabled })
+            .enabled(this.canChangeFilterSettings())
             .selectedColor(this.accentGreenTone())
             .onChange((value: boolean) => {
               this.toggleAudioKeepAlive(value).catch((err: BusinessError) => {
@@ -12760,6 +13219,7 @@ struct Index {
           this.SettingsIconText({ glyph: '◉', iconBg: this.isDarkModeActive() ? '#3A2E12' : '#FBEFD7', iconFg: '#C77E12',
             title: this.t('locationKeepAlive'), desc: this.t('locationKeepAliveHint') })
           Toggle({ type: ToggleType.Switch, isOn: this.locationKeepAliveEnabled })
+            .enabled(!this.requestingLocationPermission && this.canChangeFilterSettings())
             .onChange((value: boolean) => {
               this.onLocationKeepAliveChange(value).catch((err: BusinessError) => {
                 this.errorText = this.errorMessage(err);
@@ -12776,6 +13236,7 @@ struct Index {
           this.SettingsIconText({ glyph: '⇅', iconBg: this.isDarkModeActive() ? '#1E2E4A' : '#E8F1FE', iconFg: '#2F6FDB',
             title: this.t('dataTransferKeepAlive'), desc: this.t('dataTransferKeepAliveHint') })
           Toggle({ type: ToggleType.Switch, isOn: this.dataTransferKeepAliveEnabled })
+            .enabled(this.canChangeFilterSettings())
             .onChange((value: boolean) => {
               this.onDataTransferKeepAliveChange(value).catch((err: BusinessError) => {
                 this.errorText = this.errorMessage(err);
@@ -13275,191 +13736,234 @@ struct Index {
   }
 
   @Builder
-  private DnsSettings() {
-    Column({ space: 8 }) {
-      this.SettingsGroupTitle({ text: this.tri('Upstream DNS', '上游 DNS', '上游 DNS') })
-      Column({ space: 10 }) {
-        // Auto upstream: follow the system/router DNS (VPN mode). The manual
-        // list below stays editable and is used as the fallback.
-        Row({ space: 12 }) {
-          Column({ space: 2 }) {
-            Text(this.t('upstreamAutoTitle'))
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.primaryTextColor())
-            Text(this.t('upstreamAutoHint'))
-              .fontSize(12)
-              .lineHeight(17)
-              .fontColor(this.secondaryTextColor())
+  private ResolverCard(item: DnsServer) {
+    Column({ space: 7 }) {
+      Row({ space: 6 }) {
+        Stack() {
+          if (item.position > 0) {
+            Text(String(item.position)).fontColor(Color.White).fontSize(12).fontWeight(FontWeight.Bold)
           }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-          .opacity(this.upstreamAutoAvailable() ? 1 : 0.4)
-          Toggle({ type: ToggleType.Switch, isOn: this.upstreamAutoEnabled && this.upstreamAutoAvailable() })
-            .enabled(this.upstreamAutoAvailable())
-            .opacity(this.upstreamAutoAvailable() ? 1 : 0.4)
-            .onChange((value: boolean) => {
-              this.onUpstreamAutoChange(value);
-            })
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        // Proxy mode can't follow the system DNS — explain why it's greyed out.
-        if (!this.upstreamAutoAvailable()) {
-          Text(this.tri('Unavailable in DNS-proxy mode — the manual upstream below is used.',
-            '纯 DNS 代理模式下不可用，将使用下方手动填写的上游。',
-            '純 DNS 代理模式下不可用，將使用下方手動填寫的上游。'))
-            .fontSize(12)
-            .lineHeight(17)
-            .fontColor(this.mutedTextColor())
-            .width('100%')
-        } else if (this.upstreamAutoEnabled) {
-          Text(this.effectiveUpstreamDisplay().length > 0
-            ? this.t('upstreamAutoCurrent', this.effectiveUpstreamDisplay())
-            : this.t('upstreamAutoWaiting'))
-            .fontSize(12)
-            .lineHeight(17)
-            .fontColor(this.accentBlueTone())
-            .width('100%')
-          Divider().strokeWidth(1).color(this.cardBorderTone())
-        }
-
-        Text(this.t('upstreamDnsHint'))
-          .fontSize(12)
-          .lineHeight(18)
-          .fontColor(this.secondaryTextColor())
-          .width('100%')
-
-        TextArea({ text: this.upstreamDnsInput, placeholder: DEFAULT_UPSTREAM_DNS_IP })
-          .width('100%')
-          .height(80)
-          .fontSize(15)
-          .backgroundColor(this.sheetInputSurfaceTone())
-          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-          .borderRadius(14)
-          .border({ width: 1, color: this.sheetBorderTone() })
-          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-          .onChange((value: string) => {
-            this.onUpstreamDnsInputChange(value);
-          })
-
-        Flex({ wrap: FlexWrap.Wrap }) {
-          Button('AliDNS')
-            .type(ButtonType.Normal)
-            .fontSize(13)
-            .fontColor(this.primaryTextColor())
-            .backgroundColor(this.softPanelTone())
-            .borderRadius(10)
-            .border({ width: 1, color: this.cardBorderTone() })
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-            .margin({ right: 8, bottom: 8 })
-            .onClick(() => {
-              this.addUpstreamPreset('223.5.5.5');
-            })
-          Button('DNSPod')
-            .type(ButtonType.Normal)
-            .fontSize(13)
-            .fontColor(this.primaryTextColor())
-            .backgroundColor(this.softPanelTone())
-            .borderRadius(10)
-            .border({ width: 1, color: this.cardBorderTone() })
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-            .margin({ right: 8, bottom: 8 })
-            .onClick(() => {
-              this.addUpstreamPreset('119.29.29.29');
-            })
-          Button('Baidu')
-            .type(ButtonType.Normal)
-            .fontSize(13)
-            .fontColor(this.primaryTextColor())
-            .backgroundColor(this.softPanelTone())
-            .borderRadius(10)
-            .border({ width: 1, color: this.cardBorderTone() })
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-            .margin({ right: 8, bottom: 8 })
-            .onClick(() => {
-              this.addUpstreamPreset('180.76.76.76');
-            })
-          Button('AdGuard')
-            .type(ButtonType.Normal)
-            .fontSize(13)
-            .fontColor(this.primaryTextColor())
-            .backgroundColor(this.softPanelTone())
-            .borderRadius(10)
-            .border({ width: 1, color: this.cardBorderTone() })
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-            .margin({ right: 8, bottom: 8 })
-            .onClick(() => {
-              this.addUpstreamPreset('94.140.14.14');
-            })
-        }
-        .width('100%')
-
-        // Encrypted upstreams (DoH/DoT) — only the full AdGuardHome engine can
-        // resolve these, so the row is greyed out and disabled on lite mode.
-        Text(this.t('upstreamDnsEncryptedLabel'))
-          .fontSize(12)
-          .fontColor(this.secondaryTextColor())
-          .opacity(this.fullModeEnabled ? 1 : 0.4)
-          .width('100%')
-        Flex({ wrap: FlexWrap.Wrap }) {
-          ForEach(this.upstreamEncryptedPresets(), (preset: UpstreamPreset) => {
-            Button(preset.label)
-              .type(ButtonType.Normal)
-              .fontSize(13)
-              .fontColor(this.primaryTextColor())
-              .backgroundColor(this.softPanelTone())
-              .borderRadius(10)
-              .border({ width: 1, color: this.cardBorderTone() })
-              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-              .margin({ right: 8, bottom: 8 })
-              .enabled(this.fullModeEnabled)
-              .opacity(this.fullModeEnabled ? 1 : 0.4)
-              .onClick(() => {
-                this.addUpstreamPreset(preset.value);
-              })
-          }, (preset: UpstreamPreset) => preset.value)
-        }
-        .width('100%')
-
-        if (this.upstreamInputHasUnsupportedForLite()) {
-          Text(this.t('upstreamDnsLiteOnlyIp'))
-            .fontSize(12)
-            .lineHeight(18)
-            .fontColor(this.isDarkModeActive() ? '#F5A524' : '#B54708')
-            .width('100%')
-        }
-
-        Button(this.t('upstreamDnsApply'))
-          .type(ButtonType.Normal)
-          .width('100%')
-          .height(42)
-          .fontSize(15)
-          .fontColor(Color.White)
-          .backgroundColor(this.actionTone())
-          .borderRadius(12)
-          .onClick(() => {
-            this.applyUpstreamDns(this.upstreamDnsInput);
-          })
+        .width(20).height(20).borderRadius(10)
+        .backgroundColor(item.position > 0 ? this.actionTone() : this.softPanelTone())
+        .border({ width: item.position > 0 ? 0 : 1.5, color: paletteAlpha(this.secondaryTextColor(), '77') })
+        Text(item.custom ? this.tri('Custom', '自定义', '自訂') : item.name)
+          .fontSize(15).minFontSize(11).maxFontSize(15).maxLines(1)
+          .fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor()).layoutWeight(1)
+        Text(item.protocol).fontSize(10).fontWeight(FontWeight.Medium)
+          .fontColor(item.advanced ? this.accentGreenTone() : this.accentBlueTone())
+          .padding({ left: 5, right: 5, top: 3, bottom: 3 }).borderRadius(6)
+          .backgroundColor(item.advanced ? this.softGreenTone() : this.softBlueTone())
       }
       .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .padding(16)
-      .backgroundColor(this.elevatedSurfaceTone())
-      .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
-      .borderRadius(22)
-      .border({ width: 1, color: this.cardBorderTone() })
-      .shadow({ radius: 12, color: this.cardShadowTone() })
-      .linearGradient({
-        angle: 145,
-        colors: this.isDarkModeActive()
-          ? [['#1C283BDB', 0.0], ['#22324ADB', 1.0]]
-          : [['#FFFFFF', 0.0], ['#F6F8FB', 1.0]]
-      })
+      Text(item.value).fontSize(12).lineHeight(17).fontColor(this.secondaryTextColor())
+        .constraintSize({ minHeight: item.advanced ? 34 : 17 })
+        .wordBreak(WordBreak.BREAK_ALL).width('100%')
+      if (this.probeMs(item.value) !== 0) {
+        Row({ space: 5 }) {
+          Circle({ width: 6, height: 6 }).fill(this.probeTint(this.probeMs(item.value)))
+          Text(this.probeMs(item.value) > 0 ? String(this.probeMs(item.value)) + ' ms' :
+            this.tri('Unavailable', '不可用', '無法使用'))
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.probeTint(this.probeMs(item.value)))
+        }
+      }
+      if (item.position > 1 || item.custom) {
+        Row({ space: 6 }) {
+          if (item.position > 1) {
+            Button(this.tri('↑ Move up', '↑ 上移', '↑ 上移'))
+              .height(30).padding({ left: 8, right: 8 }).fontSize(12)
+              .fontColor(this.accentBlueTone()).backgroundColor(this.cardSurfaceTone())
+              .onClick(() => this.changeResolver(item, 'move'))
+          }
+          Blank()
+          if (item.custom) {
+            Button() {
+              SymbolGlyph($r('sys.symbol.trash')).fontSize(15).fontColor([this.secondaryTextColor()])
+            }
+            .width(32).height(30).backgroundColor(this.softPanelTone())
+            .accessibilityText(this.tri('Remove DNS server', '删除 DNS 服务器', '刪除 DNS 伺服器'))
+            .onClick(() => this.changeResolver(item, 'delete'))
+          }
+        }.width('100%')
+      }
     }
-    .width('100%')
     .alignItems(HorizontalAlign.Start)
+    .width('100%').padding(this.windowWidthVp < 360 ? 9 : 12)
+  }
+
+  @Builder
+  private ResolverGrid(advanced: boolean) {
+    Column({ space: 9 }) {
+      Row({ space: 8 }) {
+        SymbolGlyph(advanced ? $r('sys.symbol.lock_shield') : $r('sys.symbol.worldclock'))
+          .fontSize(17).fontColor([advanced ? this.accentGreenTone() : this.accentBlueTone()])
+        Text(advanced ? this.tri('Encrypted & advanced', '加密与高级 DNS', '加密與進階 DNS') :
+          this.tri('Plain DNS', '普通 DNS', '一般 DNS')).fontSize(16).fontWeight(FontWeight.Bold)
+          .fontColor(this.primaryTextColor()).layoutWeight(1)
+        if (advanced && !this.fullModeEnabled) {
+          Text(this.tri('Full engine only', '仅完整引擎', '僅完整引擎')).fontSize(12)
+            .fontColor(this.secondaryTextColor())
+        }
+      }
+      .width('100%').padding({ left: 3, right: 3 })
+      GridRow({ columns: { xs: 1, sm: 2, md: 3, lg: 4 }, gutter: 10,
+        breakpoints: { value: ['320vp', '540vp', '840vp'], reference: BreakpointsReference.ComponentSize } }) {
+        ForEach(this.resolverChoices().filter((item: DnsServer) => item.advanced === advanced),
+          (item: DnsServer) => {
+            GridCol() { this.ResolverCard(item) }
+              .backgroundColor(item.position > 0 ? this.selectedChipSurfaceTone() : this.cardSurfaceTone())
+              .borderRadius(17)
+              .border({ width: item.position > 0 ? 1.4 : 0.6, color: item.position > 0 ?
+                this.accentBlueTone() : this.cardBorderTone() })
+              .shadow({ radius: 9, color: this.cardShadowTone(), offsetY: 2 })
+              .enabled(!item.advanced || this.fullModeEnabled)
+              .opacity(item.advanced && !this.fullModeEnabled ? 0.56 : 1)
+              .onClick(() => this.changeResolver(item, 'toggle'))
+          }, (item: DnsServer) => JSON.stringify(item))
+      }
+      .alignItems(ItemAlign.Stretch)
+      .width('100%')
+    }.width('100%')
+  }
+
+  @Builder
+  private ProbeBar() {
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        Button(this.probeBatch !== 0 ? this.tri('Testing… ', '测速中 ', '測速中 ') + String(this.probeResults.length) +
+          '/' + String(probeTargets(this.upstreamDnsInput, this.fullModeEnabled).length) :
+          this.tri('Test latency', '一键测速', '一鍵測速'))
+          .enabled(this.probeBatch === 0 && probeTargets(this.upstreamDnsInput, this.fullModeEnabled).length > 0)
+          .layoutWeight(1).height(36).borderRadius(12).fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor(Color.White).backgroundColor(this.actionTone())
+          .onClick(() => { void this.runProbe(); })
+        Button(this.tri('Sort by latency', '按延迟排序', '按延遲排序'))
+          .enabled(this.probeBatch === 0 && this.probeResults.length >= 2 &&
+            this.probeResults.some((result: ResolverLatency) => result.ms > 0))
+          .layoutWeight(1).height(36).borderRadius(12).fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor(this.selectedChipTextTone()).backgroundColor(this.selectedChipSurfaceTone())
+          .onClick(() => this.applyProbeOrder())
+      }.width('100%')
+      Row({ space: 8 }) {
+        Text(this.tri('Retest on network change here', '本页切换网络时自动重测', '本頁切換網路時自動重測'))
+          .fontSize(13).fontColor(this.primaryTextColor()).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.probeOnNetworkChange })
+          .selectedColor(this.actionTone())
+          .onChange((value: boolean) => this.updateProbePreference(value))
+      }.width('100%')
+      Text(this.tri('3 lookups of example.com per selected or default server. Shows the median. Domain routes excluded.',
+        '每个地址查询 example.com 3 次，显示延迟中位数。仅测已选或默认地址，跳过分域规则。',
+        '每個位址查詢 example.com 3 次，顯示延遲中位數。僅測已選或預設位址，略過分域規則。'))
+        .width('100%').fontSize(12).lineHeight(17).fontColor(this.secondaryTextColor())
+    }
+    .width('100%').padding(13).borderRadius(18).backgroundColor(this.cardSurfaceTone())
+  }
+
+  private dnsEngineLabelTone(): string {
+    return mixTone(this.selectedChipTextTone(), this.isDarkModeActive() ? '#FFFFFF' : '#101636', 0.15);
+  }
+
+  @Builder
+  private DnsEnginePicker() {
+    Button() {
+      Row({ space: 6 }) {
+        Text(this.engineModeLabel())
+          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(this.dnsEngineLabelTone()).maxLines(1)
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor([this.dnsEngineLabelTone()])
+      }
+    }
+    .height(35).padding({ left: 13, right: 11 })
+    .backgroundColor(mixTone(this.selectedChipSurfaceTone(), this.selectedChipTextTone(), 0.12))
+    .border({ width: 1, radius: 12, color: paletteAlpha(this.selectedChipTextTone(), '66') })
+    .accessibilityText(this.engineModeLabel())
+    .enabled(this.canChangeFilterSettings())
+    .opacity(this.canChangeFilterSettings() ? 1 : 0.5)
+    .bindMenu(this.engineModeOptions())
+  }
+
+  @Builder
+  private DnsSettings() {
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        this.MeLinkIcon($r('sys.symbol.worldclock'))
+        Column({ space: 4 }) {
+          Text(this.t('upstreamAutoTitle')).fontSize(15).fontWeight(FontWeight.Medium)
+            .fontColor(this.primaryTextColor())
+          Text(!this.upstreamAutoAvailable() ?
+            this.tri('DNS proxy uses the list below.', '纯 DNS 代理使用下方列表。', '純 DNS 代理使用下方清單。') :
+            this.tri('Follow the network. Use the list below as fallback.',
+              '跟随系统，获取失败时使用下方列表。', '跟隨系統，取得失敗時使用下方清單。'))
+            .fontSize(12).lineHeight(17).fontColor(this.secondaryTextColor())
+        }
+        .alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.upstreamAutoEnabled && this.upstreamAutoAvailable() })
+          .enabled(this.upstreamAutoAvailable()).selectedColor(this.actionTone())
+          .onChange((value: boolean) => this.onUpstreamAutoChange(value))
+      }
+      .width('100%')
+      if (this.upstreamAutoAvailable() && this.upstreamAutoEnabled) {
+        Text(this.effectiveUpstreamDisplay().length > 0 ?
+          this.t('upstreamAutoCurrent', this.effectiveUpstreamDisplay()) : this.t('upstreamAutoWaiting'))
+          .fontSize(12).lineHeight(17).fontColor(this.accentBlueTone()).width('100%')
+      }
+    }
+    .width('100%').padding(15).backgroundColor(this.cardSurfaceTone()).borderRadius(20)
+    .shadow({ radius: 12, color: this.cardShadowTone(), offsetY: 3 })
+    .onAppear(() => {
+      this.probePanelVisible = true;
+      this.checkProbeNetwork();
+    })
+    .onDisAppear(() => {
+      this.probePanelVisible = false;
+      this.probeNetwork = -1;
+      this.resetProbe();
+      this.resolverDisplayOrder = [];
+    })
+
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        this.DnsEnginePicker()
+        Blank()
+        Button(this.editingResolvers ? this.t('cancel') : this.tri('＋ Add DNS', '＋ 添加 DNS', '＋ 新增 DNS'))
+          .fontSize(13).height(35).padding({ left: 13, right: 13 })
+          .fontColor(Color.White).backgroundColor(this.actionTone()).borderRadius(12)
+          .onClick(() => {
+            this.editingResolvers = !this.editingResolvers;
+            this.resolverError = '';
+            this.resolverDraft = '';
+          })
+      }.width('100%')
+      if (this.editingResolvers) {
+        TextArea({ text: this.resolverDraft, placeholder: this.fullModeEnabled ?
+          this.tri('IP, https://, tls:// or quic:// · one per line', 'IP、https://、tls:// 或 quic://，每行一个',
+            'IP、https://、tls:// 或 quic://，每行一個') :
+          this.tri('IPv4 or IPv6 · one per line', 'IPv4 或 IPv6，每行一个', 'IPv4 或 IPv6，每行一個') })
+          .height(80).fontSize(14).width('100%').backgroundColor(this.cardSurfaceTone()).borderRadius(14)
+          .onChange((value: string) => { this.resolverDraft = value; this.resolverError = ''; })
+        if (this.resolverError.length > 0) {
+          Text(this.resolverError).fontSize(12).fontColor(this.queryActionBadgeTextTone('blocked')).width('100%')
+        }
+        Button(this.tri('Add and enable', '添加并启用', '新增並啟用')).height(40).width('100%')
+          .fontColor(Color.White).backgroundColor(this.actionTone()).borderRadius(13)
+          .onClick(() => this.addResolvers())
+      }
+      Text(this.fullModeEnabled ?
+        this.tri('Tap to select. Numbers show list order. Strategy: ', '点按选择，数字表示列表顺序。查询策略为',
+          '點按選擇，數字表示清單順序。查詢策略為') + this.upstreamModeLabel(this.advancedDns.upstreamMode) :
+        this.tri('Tap to select. On timeout, try the next number.', '点按卡片选择，超时后按编号依次尝试。',
+          '點按卡片選擇，逾時後按編號依序嘗試。'))
+        .fontSize(12).lineHeight(18).fontColor(this.secondaryTextColor()).width('100%')
+      Text(this.resolverSelectionLabel()).fontSize(12).lineHeight(18).fontColor(this.accentBlueTone()).width('100%')
+      if (this.activeRunning() && (this.proxyModeEnabled || this.fullModeEnabled)) {
+        Text(this.tri('Restart filtering to use the updated list.', '更改列表后请重启过滤。', '更改清單後請重新啟動過濾。'))
+          .fontSize(12).fontColor(this.accentBlueTone()).width('100%')
+      }
+    }
+    .width('100%').alignItems(HorizontalAlign.Start)
+    this.ProbeBar()
+    this.ResolverGrid(false)
+    this.ResolverGrid(true)
     Column({ space: 8 }) {
       this.SettingsGroupTitle({ text: this.tri('Resolution options', '解析选项', '解析選項') })
       Column() {
@@ -14394,7 +14898,6 @@ struct Index {
     .onClick(() => {
       if (this.currentTab !== index) {
         this.currentTab = index;
-        this.savePersistState();
       }
     })
   }
@@ -14495,7 +14998,6 @@ struct Index {
             })
             .onChange((index: number) => {
               this.currentTab = index;
-              this.savePersistState();
             })
           } else {
             this.CurrentTabPage()

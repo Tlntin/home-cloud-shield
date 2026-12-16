@@ -3128,6 +3128,44 @@ napi_value JsReloadDnsRules(napi_env env, napi_callback_info info)
     return ReturnErrOrUndefined(env, ReloadDnsRules(rulesPath));
 }
 
+napi_value JsBeginDnsProbe(napi_env env, napi_callback_info info)
+{
+    napi_value result = nullptr;
+    napi_create_int32(env, ShieldBeginDNSProbe(), &result);
+    return result;
+}
+
+napi_value JsEndDnsProbe(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    int32_t id = 0;
+    if (argc == 1 && ReadArgInt32(env, arg, id)) {
+        ShieldEndDNSProbe(id);
+    }
+    return MakeUndefined(env);
+}
+
+// Called on an ArkTS taskpool worker. This never changes the live resolver.
+napi_value JsProbeDns(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string address, bootstrap;
+    int latency = -1;
+    int32_t id = 0;
+    if (argc == 3 && ReadArgInt32(env, argv[0], id) && ReadArgString(env, argv[1], address) && !address.empty() &&
+        ReadArgString(env, argv[2], bootstrap) && address.find('\0') == std::string::npos &&
+        bootstrap.find('\0') == std::string::npos) {
+        latency = ShieldProbeDNS(id, address.data(), bootstrap.data());
+    }
+    napi_value result = nullptr;
+    napi_create_int32(env, latency, &result);
+    return result;
+}
+
 napi_value JsSetUpstreamDns(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
@@ -3194,6 +3232,9 @@ napi_value Init(napi_env env, napi_value exports)
         {"detachAppTunnel", nullptr, JsDetachAppTunnel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopDnsFilter", nullptr, JsStopDnsFilter, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reloadDnsRules", nullptr, JsReloadDnsRules, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"beginDnsProbe", nullptr, JsBeginDnsProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeDns", nullptr, JsProbeDns, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"endDnsProbe", nullptr, JsEndDnsProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setUpstreamDns", nullptr, JsSetUpstreamDns, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStats", nullptr, JsGetStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setNativeVerboseLog", nullptr, JsSetNativeVerboseLog, nullptr, nullptr, nullptr, napi_default, nullptr},

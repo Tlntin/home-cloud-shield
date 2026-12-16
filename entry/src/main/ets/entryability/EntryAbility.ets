@@ -1,4 +1,5 @@
-import { AbilityConstant, ConfigurationConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { CONFIG_CONTINUE_KEY, CONFIG_CONTINUE_SOURCE, configSync } from '../data/ConfigSync';
@@ -7,6 +8,30 @@ const DOMAIN = 0x0000;
 
 export default class EntryAbility extends UIAbility {
   private currentWindowStage?: window.WindowStage;
+  private mainWindow?: window.Window;
+
+  onConfigurationUpdate(config: Configuration): void {
+    if (config.colorMode !== undefined) {
+      void this.updateSystemBars(config.colorMode);
+    }
+  }
+
+  private async updateSystemBars(mode: ConfigurationConstant.ColorMode | undefined): Promise<void> {
+    if (!this.mainWindow || deviceInfo.deviceType === '2in1') {
+      return;
+    }
+    const color = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ? '#FFFFFF' : '#161B26';
+    try {
+      await this.mainWindow.setWindowSystemBarProperties({
+        statusBarColor: '#00000000',
+        navigationBarColor: '#00000000',
+        statusBarContentColor: color,
+        navigationBarContentColor: color
+      });
+    } catch (err) {
+      hilog.warn(DOMAIN, 'EntryAbility', 'Failed to set system bars: %{public}s', JSON.stringify(err));
+    }
+  }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.receiveContinuation(want, launchParam);
@@ -59,6 +84,7 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     this.currentWindowStage = windowStage;
+    this.mainWindow = undefined;
     // Main window is created, set main page for this ability
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
 
@@ -77,13 +103,9 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, 'testTag', 'Failed to enable immersive layout. Cause: %{public}s', JSON.stringify(err));
       }
 
-      try {
-        await mainWindow.setWindowSystemBarProperties({
-          statusBarColor: '#00000000',
-          navigationBarColor: '#00000000'
-        });
-      } catch (err) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to set system bar properties. Cause: %{public}s', JSON.stringify(err));
+      if (this.currentWindowStage === windowStage) {
+        this.mainWindow = mainWindow;
+        await this.updateSystemBars(this.context.config.colorMode);
       }
     }).catch((err: Error) => {
       hilog.error(DOMAIN, 'testTag', 'Failed to get main window. Cause: %{public}s', JSON.stringify(err));
@@ -98,6 +120,7 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     this.currentWindowStage = undefined;
+    this.mainWindow = undefined;
     // Main window is destroyed, release UI related resources
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
   }

@@ -1,3 +1,4 @@
+import { observePageWindow } from '../components/PageWindow';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
@@ -27,8 +28,8 @@ struct OpenSourceLicensePage {
   @State showingTunLicense: boolean = false;
   @State avoidPaddingTop: number = 0;
   @State avoidPaddingBottom: number = 0;
-  private mainWindow?: window.Window;
-  private hasBoundWindowAvoidAreaListeners: boolean = false;
+  private releaseWindow?: () => void;
+  private loadGeneration: number = 0;
   private licenseScroller: Scroller = new Scroller();
 
   private isDarkModeActive(): boolean {
@@ -52,48 +53,31 @@ struct OpenSourceLicensePage {
   }
 
   aboutToAppear(): void {
-    void this.initWindowAvoidPadding();
-    this.loadLicense();
+    this.releaseWindow?.();
+    this.releaseWindow = observePageWindow(this.getHostContext(), (win) => this.updateWindowAvoidPadding(win));
+    void this.loadLicense();
   }
 
-  private async initWindowAvoidPadding(): Promise<void> {
-    try {
-      this.mainWindow = await window.getLastWindow(this.getHostContext());
-      this.updateWindowAvoidPadding();
-      if (!this.hasBoundWindowAvoidAreaListeners && this.mainWindow !== undefined) {
-        this.mainWindow.on('avoidAreaChange', () => {
-          this.updateWindowAvoidPadding();
-        });
-        this.mainWindow.on('windowSizeChange', () => {
-          this.updateWindowAvoidPadding();
-        });
-        this.hasBoundWindowAvoidAreaListeners = true;
-      }
-    } catch (_) {
-      this.avoidPaddingTop = 0;
-      this.avoidPaddingBottom = 0;
-    }
+  aboutToDisappear(): void {
+    this.loadGeneration++;
+    this.releaseWindow?.();
+    this.releaseWindow = undefined;
   }
 
-  private updateWindowAvoidPadding(): void {
-    if (this.mainWindow === undefined) {
-      this.avoidPaddingTop = 0;
-      this.avoidPaddingBottom = 0;
-      return;
-    }
+  private updateWindowAvoidPadding(win: window.Window): void {
     try {
       const uiContext = this.getUIContext();
       let topInsetVp = 0;
       let bottomInsetVp = 0;
       try {
-        const systemArea: window.AvoidArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+        const systemArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
         topInsetVp = Math.max(topInsetVp, uiContext.px2vp(systemArea.topRect.height));
         bottomInsetVp = Math.max(bottomInsetVp, uiContext.px2vp(systemArea.bottomRect.height));
       } catch (_) {
       }
       try {
         const navArea: window.AvoidArea =
-          this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+          win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
         bottomInsetVp = Math.max(bottomInsetVp, uiContext.px2vp(navArea.bottomRect.height));
       } catch (_) {
       }
@@ -114,33 +98,38 @@ struct OpenSourceLicensePage {
   }
 
   private async loadLicense(): Promise<void> {
+    const generation = ++this.loadGeneration;
     this.loading = true;
     this.errorText = '';
     this.lines = [];
-    try {
-      const overview = await this.readLicenseFile(LICENSE_RAWFILE);
-      const gpl = await this.readLicenseFile(GPL_RAWFILE);
-      if (overview.length === 0 || gpl.length === 0) {
-        this.errorText = this.t('licenseUnavailable');
-      } else {
-        this.lines = `${overview}\n\n${gpl}`.split('\n');
-      }
-    } catch (_) {
-      this.errorText = this.t('licenseUnavailable');
+    const files = await Promise.all([
+      this.readLicenseFile(LICENSE_RAWFILE),
+      this.readLicenseFile(GPL_RAWFILE),
+      this.readLicenseFile(TUN_LICENSE_RAWFILE)
+    ]);
+    if (generation !== this.loadGeneration) {
+      return;
     }
-    try {
-      const tunText = await this.readLicenseFile(TUN_LICENSE_RAWFILE);
-      this.tunLines = tunText.length > 0 ? tunText.split('\n') : [];
-    } catch (_) {
-      // Builds that omit the optional TUN core omit its notice resource.
-      this.tunLines = [];
+    if (!files[0] || !files[1]) {
+      this.errorText = this.t('licenseUnavailable');
+    } else {
+      this.lines = `${files[0]}\n\n${files[1]}`.split('\n');
+    }
+    // Builds without the optional TUN core may omit its notice.
+    this.tunLines = files[2] ? files[2].split('\n') : [];
+    if (this.tunLines.length === 0) {
+      this.showingTunLicense = false;
     }
     this.loading = false;
   }
 
   private async readLicenseFile(path: string): Promise<string> {
-    const data = await this.getHostContext().resourceManager.getRawFileContent(path);
-    return util.TextDecoder.create('utf-8').decodeToString(data).trimEnd();
+    try {
+      const data = await this.getHostContext().resourceManager.getRawFileContent(path);
+      return util.TextDecoder.create('utf-8').decodeToString(data).trimEnd();
+    } catch (_) {
+      return '';
+    }
   }
 
   private selectLicense(tun: boolean): void {

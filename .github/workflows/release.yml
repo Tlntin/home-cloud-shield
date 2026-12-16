@@ -36,6 +36,10 @@ jobs:
             echo "::error::Changelog file $NOTES not found"
             exit 1
           fi
+          INVITE_URL="https://appgallery.huawei.com/apptest/AVjb9ObxjuW"
+          if ! grep -Fq "$INVITE_URL" "$NOTES"; then
+            printf '\n\n[加入新版邀请测试 / Join the invitation test via AppTest](%s)\n' "$INVITE_URL" >> "$NOTES"
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --title "v${VERSION}" \
             --notes-file "$NOTES" \

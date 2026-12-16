@@ -1,3 +1,4 @@
+import { DEFAULT_RESOLVER, effectiveResolvers, plainResolver } from '../data/DnsServers';
 import { Want, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { process } from '@kit.ArkTS';
@@ -72,7 +73,7 @@ const TUN_ADDRESS_IPV6 = 'fd00:ad00::2';
 const DNS_SERVER_IPV6 = 'fd00:ad00::1';
 const IPV6_ROUTE = 'fd00:ad00::';
 const IPV6_PREFIX_LENGTH = 64;
-const UPSTREAM_DNS_IP = '119.29.29.29';
+const UPSTREAM_DNS_IP = DEFAULT_RESOLVER;
 interface LogLimits {
   logRetentionDays?: number;
   logMaxSizeMb?: number;
@@ -323,7 +324,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private lastNote: string = 'DNS filter has not been started yet.';
   private lastRulesSignature: string = '';
   private lastHTTPSRulesSignature: string = '';
-  private lastUpstreamSignature: string = '';
+  private lastUpstreamSnapshot: string | undefined = undefined;
   private upstreamReloadPending: boolean = false;
   // Network-change watcher (Tier 2): when the underlying network switches, its
   // DNS servers change, so the per-resolver host routes baked into the tun at
@@ -340,7 +341,14 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     return content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim() === LEGACY_DEFAULT_RULES_TEXT;
   }
 
+  private permissionProbe: boolean = false;
+
   onCreate(want: Want): void {
+    // A permission check must not start the engine, clear logs or publish status.
+    this.permissionProbe = this.wantBooleanParam(want, 'permissionProbe', false);
+    if (this.permissionProbe) {
+      return;
+    }
     hilog.info(DOMAIN, TAG, '==/vpn_ext/onCreate/ ability=%{public}s', want.abilityName ?? '');
     this.ensureRuntimeFiles(want);
     // Smoke test (increment 1): prove the prebuilt AdGuardHome full-mode .so
@@ -369,6 +377,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   }
 
   onDestroy(): void {
+    if (this.permissionProbe) {
+      return;
+    }
     this.appendDebugLog(`==/vpn_ext/on_destroy/ phase=${this.lastPhase} reconfiguring=${this.reconfiguring}`);
     hilog.info(DOMAIN, TAG, '%{public}s', '==/vpn_ext/onDestroy/');
     this.destroyVpn().catch((err: BusinessError) => {
@@ -431,7 +442,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     if (this.isLegacyDefaultRulesText(existingRules)) {
       this.writeTextFile(this.rulesFilePath, '');
     }
-    this.upstreamConfig = this.parseUpstreamConfig();
+    this.upstreamConfig = this.parseUpstreamConfig(this.readUpstreamSnapshot() ?? '');
     // Provisional until createTunAndStartFilter resolves it against the live
     // network (auto mode). In manual mode this is already the final value.
     this.upstreamDnsIp = this.upstreamConfig.manual;
@@ -648,7 +659,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private appSplitFileSignature(): string {
     try {
       const stat = fileIo.statSync(this.appSplitFilePath);
-      return `${stat.ino}:${stat.mtime}:${stat.size}`;
+      return `${stat.ino}:${stat.mtimeNs ?? stat.mtime}:${stat.size}`;
     } catch (_) {
       return '';
     }
@@ -710,7 +721,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       if (ip.startsWith('127.') || ip === '::1' || ip === '0.0.0.0' || ip === '::') {
         return;
       }
-      if (!this.isLikelyIpAddress(ip)) {
+      if (!plainResolver(ip)) {
         return;
       }
       if (this.blockIpv6Connections && ip.includes(':')) {
@@ -752,7 +763,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       const servers: connection.NetAddress[] = props.dnses ?? [];
       servers.forEach((s: connection.NetAddress) => {
         const ip: string = (s.address ?? '').trim();
-        if (ip.length > 0 && this.isLikelyIpAddress(ip) && !result.dns.includes(ip)) {
+        if (ip.length > 0 && plainResolver(ip) && !result.dns.includes(ip)) {
           result.dns.push(ip);
         }
       });
@@ -868,12 +879,12 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       let nativeError: string | undefined;
       // Bind the baseline to what this engine actually reads. A save during
       // create() must not silently mark a stale upstream as applied.
-      const upstreamSignature = this.upstreamFileSignature();
-      this.upstreamConfig = this.parseUpstreamConfig();
+      const upstreamSnapshot = this.readUpstreamSnapshot();
+      this.upstreamConfig = this.parseUpstreamConfig(upstreamSnapshot ?? '');
       this.upstreamDnsIp = this.computeEffectiveUpstream(underlyingDns);
       this.appendDebugLog(`==/vpn_ext/upstream_effective/ auto=${this.upstreamConfig.auto} upstream=${this.upstreamDnsIp.replace(/\n/g, ',')}`);
       if (keepAgh && previousIpv4Only === this.tunnelIpv4Only && previousUpstream === this.upstreamDnsIp &&
-        upstreamSignature === this.lastUpstreamSignature &&
+        upstreamSnapshot === this.lastUpstreamSnapshot &&
         this.aghInputsUnchanged()) {
         this.appendDebugLog('==/vpn_ext/agh_reused/');
       } else if (this.filterMode === FILTER_MODE_FULL) {
@@ -956,7 +967,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       if (nativeError !== undefined) {
         throw new Error(nativeError);
       }
-      this.lastUpstreamSignature = upstreamSignature;
+      this.lastUpstreamSnapshot = upstreamSnapshot;
       if (tunnelRules !== undefined) {
         const logPath = `${this.context.filesDir}/${VPN_DIR_NAME}/${APP_TUNNEL_LOG_FILE}`;
         const httpsRulesError = this.reloadHTTPSURLRules(true, httpsPaths);
@@ -988,7 +999,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     return this.filterMode === FILTER_MODE_FULL && this.appTunnelRules !== undefined &&
       !this.upstreamConfig.auto && this.lastRulesSignature.length > 0 &&
       this.lastRulesSignature === this.rulesFileSignature() &&
-      this.lastUpstreamSignature === this.upstreamFileSignature();
+      this.lastUpstreamSnapshot !== undefined && this.lastUpstreamSnapshot === this.readUpstreamSnapshot();
   }
 
   private async reapplyVpnConfig(observed: UnderlyingNetwork, networkChange: boolean = false): Promise<void> {
@@ -1301,7 +1312,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private notifyConfigSignature(): string {
     try {
       const stat = fileIo.statSync(this.notifyConfigFilePath);
-      return `${stat.mtime}:${stat.size}`;
+      return `${stat.ino}:${stat.mtimeNs ?? stat.mtime}:${stat.size}`;
     } catch (_) {
       return '';
     }
@@ -1500,56 +1511,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   }
 
-  private isLikelyIpAddress(value: string): boolean {
-    const v: string = value.trim();
-    if (v.length === 0) {
-      return false;
-    }
-    if (v.includes(':')) {
-      return /^[0-9a-fA-F:.]+$/.test(v);
-    }
-    const parts: string[] = v.split('.');
-    if (parts.length !== 4) {
-      return false;
-    }
-    for (const part of parts) {
-      if (!/^\d{1,3}$/.test(part)) {
-        return false;
-      }
-      if (parseInt(part, 10) > 255) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  // Reads the upstream resolver from its file, falling back to the built-in
-  // default when the file is missing, empty, or not a valid IP address.
-  // Reads the upstream resolver list from its file (one or more IPs separated by
-  // newlines/commas), keeping only valid, de-duplicated entries. Falls back to
-  // the built-in default when nothing valid is found. The native layer applies
-  // them in order with failover.
-  // AdGuardHome upstream forms only the full engine understands: scheme URLs
-  // (DoH/DoT/DoQ/...), domain-specific [/example.com/]server syntax, and bare
-  // hostname[:port]. The lightweight native engine handles plain IPs only.
-  private isAdvancedUpstream(value: string): boolean {
-    const v: string = value.trim();
-    if (v.length === 0) {
-      return false;
-    }
-    if (/^(udp|tcp|tls|https|h3|quic|sdns):\/\/\S+$/i.test(v)) {
-      return true;
-    }
-    if (/^\[\/.*\/\].+$/.test(v)) {
-      return true;
-    }
-    return /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+(:\d{1,5})?$/.test(v);
-  }
-
   // Parse upstream.txt into the auto flag + the manual/fallback resolver list. An
   // "__AUTO__" first line turns on auto mode; the rest is the fallback.
-  private parseUpstreamConfig(): UpstreamConfig {
-    const content: string = this.readTextFile(this.upstreamDnsFilePath);
+  private parseUpstreamConfig(content: string): UpstreamConfig {
     const lines: string[] = content.split(/[\r\n]+/).map((l: string) => l.trim()).filter((l: string) => l.length > 0);
     if (lines.length > 0 && lines[0] === UPSTREAM_AUTO_MARKER) {
       return { auto: true, manual: this.parseUpstreamList(lines.slice(1).join('\n')) };
@@ -1560,18 +1524,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   // Keep only valid, de-duplicated resolver entries. Full mode also allows
   // DoH/DoT/hostname forms; the lightweight engine is restricted to IP literals.
   private parseUpstreamList(content: string): string {
-    const allowAdvanced: boolean = this.filterMode === FILTER_MODE_FULL;
-    const valid: string[] = [];
-    for (const raw of content.split(/[\s,;]+/)) {
-      const entry: string = raw.trim();
-      if (entry.length === 0 || entry === UPSTREAM_AUTO_MARKER || valid.includes(entry)) {
-        continue;
-      }
-      if (this.isLikelyIpAddress(entry) || (allowAdvanced && this.isAdvancedUpstream(entry))) {
-        valid.push(entry);
-      }
-    }
-    return valid.length > 0 ? valid.join('\n') : UPSTREAM_DNS_IP;
+    return effectiveResolvers(content, this.filterMode === FILTER_MODE_FULL).join('\n');
   }
 
   // Filter the system/router resolvers down to ones usable as a plain upstream:
@@ -1591,7 +1544,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       if (lower.startsWith('fe80') || lower.includes('%')) {
         return;  // IPv6 link-local / scoped — unusable as a bare upstream
       }
-      if (!this.isLikelyIpAddress(ip)) {
+      if (!plainResolver(ip)) {
         return;
       }
       out.push(ip);
@@ -1661,7 +1614,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     // bootstrap_dns must be plain IPs — it is what resolves DoH/DoT hostnames, so
     // feeding it a DoH URL would deadlock the bootstrap. Keep only IP upstreams and
     // fall back to the default resolver when every upstream is encrypted.
-    const bootstrapIps: string[] = upstreams.filter((u: string) => this.isLikelyIpAddress(u));
+    const bootstrapIps: string[] = upstreams.filter((u: string) => plainResolver(u));
     if (bootstrapIps.length === 0) {
       bootstrapIps.push(UPSTREAM_DNS_IP);
     }
@@ -1846,18 +1799,20 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private rulesFileSignature(): string {
     try {
       const stat = fileIo.statSync(this.rulesFilePath);
-      return `${stat.ino}:${stat.mtime}:${stat.size}`;
+      return `${stat.ino}:${stat.mtimeNs ?? stat.mtime}:${stat.size}`;
     } catch (_) {
       return '';
     }
   }
 
-  private upstreamFileSignature(): string {
+  // Two atomic replacements can reuse the same inode, second and size.
+  // Compare the small upstream list itself. Empty resets the default, while
+  // an unreadable file must leave the live resolver unchanged.
+  private readUpstreamSnapshot(): string | undefined {
     try {
-      const stat = fileIo.statSync(this.upstreamDnsFilePath);
-      return `${stat.mtime}:${stat.size}`;
+      return fileIo.readTextSync(this.upstreamDnsFilePath);
     } catch (_) {
-      return '';
+      return undefined;
     }
   }
 
@@ -1871,28 +1826,28 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     if (this.filterMode === FILTER_MODE_FULL || this.upstreamReloadPending) {
       return;
     }
-    const signature: string = this.upstreamFileSignature();
-    if (signature.length === 0 || signature === this.lastUpstreamSignature) {
+    const snapshot = this.readUpstreamSnapshot();
+    if (snapshot === undefined || snapshot === this.lastUpstreamSnapshot) {
       return;
     }
     // Auto mode needs the live underlying DNS (async); manual is immediate.
-    void this.applyUpstreamLive(signature);
+    void this.applyUpstreamLive(snapshot);
   }
 
-  private async applyUpstreamLive(signature: string): Promise<void> {
+  private async applyUpstreamLive(snapshot: string): Promise<void> {
     const owner = this.vpnConnection;
     this.upstreamReloadPending = true;
     try {
-      const config = this.parseUpstreamConfig();
+      const config = this.parseUpstreamConfig(snapshot);
       const underlyingDns: string[] = config.auto ? (await this.queryUnderlyingNetwork()).dns : [];
       if (this.closing || this.reconfiguring || owner !== this.vpnConnection || this.tunFd < 0 ||
-        signature !== this.upstreamFileSignature()) {
+        (config.auto && snapshot !== this.readUpstreamSnapshot())) {
         return;
       }
       const nextUpstream: string = this.computeEffectiveUpstream(underlyingDns, config);
       if (nextUpstream === this.upstreamDnsIp) {
         this.upstreamConfig = config;
-        this.lastUpstreamSignature = signature;
+        this.lastUpstreamSnapshot = snapshot;
         return;
       }
       const err: string | undefined = vpnclientbridge.setUpstreamDns(nextUpstream);
@@ -1902,7 +1857,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       } else {
         this.upstreamConfig = config;
         this.upstreamDnsIp = nextUpstream;
-        this.lastUpstreamSignature = signature;
+        this.lastUpstreamSnapshot = snapshot;
         hilog.info(DOMAIN, TAG, '==/vpn_ext/upstream_set/ upstream=%{public}s', nextUpstream);
         this.appendDebugLog(`==/vpn_ext/upstream_set/ auto=${config.auto} upstream=${nextUpstream.replace(/\n/g, ',')}`);
       }

@@ -33,6 +33,21 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/version"
 )
 
+//export ShieldBeginDNSProbe
+func ShieldBeginDNSProbe() C.int {
+	return C.int(beginDNSProbe())
+}
+
+//export ShieldEndDNSProbe
+func ShieldEndDNSProbe(id C.int) {
+	endDNSProbe(int32(id))
+}
+
+//export ShieldProbeDNS
+func ShieldProbeDNS(id C.int, address, bootstrap *C.char) C.int {
+	return C.int(probeInBatch(int32(id), C.GoString(address), C.GoString(bootstrap)))
+}
+
 // AdGuardHomeVersion returns the AdGuard Home version string.
 //
 //export AdGuardHomeVersion

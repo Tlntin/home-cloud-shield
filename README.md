@@ -9,12 +9,12 @@
 ![OpenHarmony](https://img.shields.io/badge/OpenHarmony-App-blue)
 ![ArkTS](https://img.shields.io/badge/ArkTS-C%2B%2B%20Bridge-6f42c1)
 ![AdGuardHome](https://img.shields.io/badge/AdGuardHome-v0.107.64-2ea44f)
-![Version](https://img.shields.io/badge/Version-v0.2.3-orange)
+![Version](https://img.shields.io/badge/Version-v0.2.4-orange)
 ![License](https://img.shields.io/badge/License-GPL--3.0--only-red)
 
 `栖云盾` 是一个面向 **HarmonyOS 6.0+** 的本地 DNS 过滤应用：通过**本地 VPN** 或**纯 DNS 代理**接管 DNS 流量，按 **AdGuard 风格规则**拦截广告与跟踪域名，内置**轻量级 / 完整（AdGuardHome）双过滤引擎**。
 
-项目地址：<https://github.com/Tlntin/home-cloud-shield> ｜ 当前版本：**v0.2.3**（[更新日志](#更新日志)）
+项目地址：<https://github.com/Tlntin/home-cloud-shield> ｜ 当前版本：**v0.2.4**（[更新日志](#更新日志)）
 
 ## 目录
 
@@ -41,6 +41,7 @@
 - **两种模式均可使用** 在线订阅，支持本地缓存、查看、刷新和检测。
 - **完整模式专属** 独立 DNS 重写设置、DNS 高级设置（拦截方式 / 上游模式 / 缓存 / DNSSEC / 限速）、AdGuardHome 管理面板。
 - **日志与统计**：DNS 查询日志基于 SQLite 持久存储，「已放行 / 已拦截」跨重启累计，卡片点击直达对应筛选列表，另有域名排行、调试日志，以及**常驻通知栏**（实时显示已拦截 / 已放行 / 总解析，默认关闭以省电）。
+- **DNS 测速** 在「我的 → 防护设置 → DNS 解析」勾选地址，点「一键测速」。每个地址查询 `example.com` 三次，显示延迟中位数。未勾选时测试默认地址，跳过分域规则。点「按延迟排序」才会保存新顺序。切换网络时可在本页自动重测，默认关闭。完整引擎仍按所选查询策略运行。
 - **其他**：自定义上游 DNS（IP 预设 AliDNS / DNSPod / Baidu / AdGuard，完整引擎还支持 DoH / DoT 等加密上游）、**自动跟随系统 / 路由器上游**（VPN 模式）、后台保活（音频 / 定位 / 数据传输）、沉浸式模糊标题栏、深浅色主题、简中 / English / 繁中三语即时切换。
 
 ## 应用截图
@@ -51,30 +52,13 @@
 
 ## 获取与安装
 
-**华为应用市场邀请测试**（中国大陆）
+**AppTest 邀请测试**（中国大陆）
 
-| 版本 | 邀请测试链接 | 测试结束时间（北京时间） |
-| --- | --- | --- |
-| v0.2.3（最新版） | [加入 v0.2.3 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44&invitationCode=56zMSsvLM0t) | 2027 年 3 月 14 日 22:15 |
-| v0.2.2 | [加入 v0.2.2 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899&invitationCode=56zMSsvLM0t) | 2027 年 3 月 14 日 18:40 |
-| v0.2.1 | [加入 v0.2.1 邀请测试](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb&invitationCode=56zMSsvLM0t) | 2027 年 3 月 14 日 14:00 |
+栖云盾后续版本统一使用同一个 AppTest 邀请链接。请在鸿蒙设备上打开 <https://appgallery.huawei.com/apptest/AVjb9ObxjuW>，按页面提示加入测试。
 
-如果打开**最新版**链接时显示 **「任务已结束」或「任务未开始」**，可能仍在审核中或尚未到开始时间。请稍后再试，也可以先使用上一版。
+如果还没安装 AppTest，请先在应用市场安装，再重新打开上面的链接。新版栖云盾也提供「我的 → 加入邀请测试」入口。
 
-以上版本共用同一个邀请码，有效期为 **30 天**，将于 **2027 年 1 月 13 日 15:50**（北京时间）到期。如果已过期，请[提交 Issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=%E9%82%80%E8%AF%B7%E7%A0%81%E5%B7%B2%E8%BF%87%E6%9C%9F) 提醒我们更新邀请码。
-
-<details>
-<summary>查看邀请码和链接拼接方式</summary>
-
-上方链接已包含邀请码 `56zMSsvLM0t`。如果页面提示输入邀请码，请复制此码。
-
-手动拼接时，在 [v0.2.3 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44)、[v0.2.2 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899) 或 [v0.2.1 测试地址](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb)末尾加上 `&invitationCode=56zMSsvLM0t`。
-
-```text
-https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCode=邀请码
-```
-
-</details>
+遇到问题或有功能建议，欢迎到 [GitHub Issues](https://github.com/Tlntin/home-cloud-shield/issues) 查看或提交反馈。
 
 直接从 **Releases** 获取安装包：<https://github.com/Tlntin/home-cloud-shield/releases>
 
@@ -103,6 +87,10 @@ https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCod
 
 ## 更新日志
 
+[通过 AppTest 加入新版邀请测试](https://appgallery.huawei.com/apptest/AVjb9ObxjuW)
+
+**v0.2.4 新增 DNS 一键测速。** 可比较服务器延迟、按延迟排序，也可在 DNS 解析页开启切网自动重测。冷启动直接进入首页，「我的」新增固定的 AppTest 邀请入口和 GitHub 反馈入口。[完整更新日志](./docs/CHANGELOG-0.2.4.md)
+
 **v0.2.3 修复了全量 VPN 长时间运行后新请求可能无法连接的问题。** 减少后台 CPU 占用，改善切换网络后的 DNS 和 IPv6 连接恢复。[完整更新日志](./docs/CHANGELOG-0.2.3.md)
 
 **v0.2.2 修复了全量 VPN 下部分广告请求漏拦的问题。** 即使应用使用缓存的 IP 地址，栖云盾也会用 DNS 规则复查 HTTP 请求和 TLS 握手中可见的域名。无需安装证书。[完整更新日志](./docs/CHANGELOG-0.2.2.md)
@@ -116,7 +104,7 @@ https://appgallery.huawei.com/link/invite-test-wap?taskId=任务ID&invitationCod
 - 导入规则支持逐条可视化编辑、文本编辑和实时预览，注释会单独标记。
 - 平板横屏使用系统居中弹窗，左侧编辑、右侧预览，保存和更新操作位于右上角。
 
-完整变更（中英双语）：[v0.2.3](./docs/CHANGELOG-0.2.3.md) ｜ [v0.2.2](./docs/CHANGELOG-0.2.2.md) ｜ [v0.2.1](./docs/CHANGELOG-0.2.1.md) ｜ [v0.2.0](./docs/CHANGELOG-0.2.0.md) ｜ [v0.1.4](./docs/CHANGELOG-0.1.4.md) ｜ [v0.1.3](./docs/CHANGELOG-0.1.3.md) ｜ [v0.1.2](./docs/CHANGELOG-0.1.2.md) ｜ [v0.1.1](./docs/CHANGELOG-0.1.1.md) ｜ [v0.1.0](./docs/CHANGELOG-0.1.0.md) ｜ [v0.0.9](./docs/CHANGELOG-0.0.9.md) ｜ [v0.0.8](./docs/CHANGELOG-0.0.8.md) ｜ [v0.0.7](./docs/CHANGELOG-0.0.7.md) ｜ [v0.0.6](./docs/CHANGELOG-0.0.6.md) ｜ [v0.0.5](./docs/CHANGELOG-0.0.5.md) ｜ [v0.0.4](./docs/CHANGELOG-0.0.4.md) ｜ [v0.0.3 及更早](./docs/CHANGELOG-0.0.3.md)
+完整变更（中英双语）：[v0.2.4](./docs/CHANGELOG-0.2.4.md) ｜ [v0.2.3](./docs/CHANGELOG-0.2.3.md) ｜ [v0.2.2](./docs/CHANGELOG-0.2.2.md) ｜ [v0.2.1](./docs/CHANGELOG-0.2.1.md) ｜ [v0.2.0](./docs/CHANGELOG-0.2.0.md) ｜ [v0.1.4](./docs/CHANGELOG-0.1.4.md) ｜ [v0.1.3](./docs/CHANGELOG-0.1.3.md) ｜ [v0.1.2](./docs/CHANGELOG-0.1.2.md) ｜ [v0.1.1](./docs/CHANGELOG-0.1.1.md) ｜ [v0.1.0](./docs/CHANGELOG-0.1.0.md) ｜ [v0.0.9](./docs/CHANGELOG-0.0.9.md) ｜ [v0.0.8](./docs/CHANGELOG-0.0.8.md) ｜ [v0.0.7](./docs/CHANGELOG-0.0.7.md) ｜ [v0.0.6](./docs/CHANGELOG-0.0.6.md) ｜ [v0.0.5](./docs/CHANGELOG-0.0.5.md) ｜ [v0.0.4](./docs/CHANGELOG-0.0.4.md) ｜ [v0.0.3 及更早](./docs/CHANGELOG-0.0.3.md)
 
 ## 引擎与网络模式
 

@@ -2,6 +2,8 @@
 
 ## [0.2.3] - 2026-12-14
 
+[加入新版邀请测试 / Join the invitation test via AppTest](https://appgallery.huawei.com/apptest/AVjb9ObxjuW)
+
 ### 中文
 
 **修复长时间开启全量 VPN 后，新请求可能无法连接的问题。** 应用断开后，即使服务器迟迟没有响应，栖云盾也会释放连接。短暂的 DNS 查询结束后，空闲连接会更快回收。

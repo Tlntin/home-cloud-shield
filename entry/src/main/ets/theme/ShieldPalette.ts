@@ -26,7 +26,7 @@ export function paletteAlpha(color: string, alpha: string): string {
   return '#' + alpha + color.substring(1);
 }
 
-function mix(base: string, tint: string, ratio: number): string {
+export function mix(base: string, tint: string, ratio: number): string {
   let color = '#';
   for (let index = 1; index <= 5; index += 2) {
     const from = parseInt(base.substring(index, index + 2), 16);

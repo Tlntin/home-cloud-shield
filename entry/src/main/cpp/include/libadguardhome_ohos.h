@@ -122,6 +122,9 @@ extern ShieldDecision ShieldRulesMatch(uintptr_t id, char* name, uint16_t qtype,
 //
 extern ShieldDecision ShieldRulesCheckAnswer(uintptr_t id, void* original, int size, void* response, int n);
 extern ShieldDecision ShieldFinishAlias(void* original, int size, void* target, int targetSize, void* response, int n);
+extern int ShieldBeginDNSProbe();
+extern void ShieldEndDNSProbe(int id);
+extern int ShieldProbeDNS(int id, char* address, char* bootstrap);
 
 // AdGuardHomeVersion returns the AdGuard Home version string.
 //

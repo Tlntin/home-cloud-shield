@@ -65,8 +65,8 @@ function contentStyle(titleColor: ResourceColor, subTitleColor: ResourceColor,
   const iconBg: ResourceColor | undefined = titleBarMaterialAvailable() ? undefined : pageColor;
   return {
     titleStyle: { mainTitleColor: titleColor, subTitleColor: subTitleColor },
-    menuStyle: { backgroundColor: iconBg, iconColor: $r('sys.color.icon_primary') },
-    backIconStyle: { backgroundColor: iconBg, iconColor: $r('sys.color.icon_primary') },
+    menuStyle: { backgroundColor: iconBg, iconColor: titleColor },
+    backIconStyle: { backgroundColor: iconBg, iconColor: titleColor },
   };
 }
 

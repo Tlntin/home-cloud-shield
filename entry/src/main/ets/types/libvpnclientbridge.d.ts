@@ -68,6 +68,9 @@ declare module 'libvpnclientbridge.so' {
   export function stopDnsFilter(): string | undefined;
   export function reloadDnsRules(rulesPath: string): string | undefined;
   export function setUpstreamDns(upstreamDnsIp: string): string | undefined;
+  export function beginDnsProbe(): number;
+  export function endDnsProbe(id: number): void;
+  export function probeDns(id: number, address: string, bootstrap: string): number;
   export function getStats(): string;
   // Toggles the native per-query / packet-counter hilog lines. Default off:
   // one hilog call per DNS query is a measurable battery cost. Turn on only

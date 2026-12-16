@@ -12,6 +12,7 @@
     ],
     "deliveryWithInstall": true,
     "installationFree": false,
+    "querySchemes": ["apptest"],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"

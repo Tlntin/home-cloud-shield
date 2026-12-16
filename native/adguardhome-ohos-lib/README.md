@@ -30,6 +30,22 @@ native/adguardhome-ohos-lib/
 - 应用生成的运行文件首行可包含 `! hcs:subs ` 和空格分隔的缓存文件名，目录固定为 `subs/`。不要将该行写入导出文件。
 - 更新本地库和头文件后再构建 HAP。旧版共享库缺少 `ShieldRulesOpen` 等接口。
 
+### 上游 DNS 测速
+
+`dns_probe.go` 使用独立客户端，向同一个上游最多发送三次 `example.com` 的 A 查询，单个地址最多等待 6 秒。至少两次收到有效应答才报告延迟。失败视为最慢的一次，三次测量取中位数。离开页面或切换网络会取消当前批次。已发出的请求可能仍在等待应答，结果会被丢弃。
+
+更新后需要重建 `libadguardhome_ohos.so` 和头文件，确保包含 `ShieldBeginDNSProbe`、`ShieldProbeDNS` 和 `ShieldEndDNSProbe`。测速查询使用批次编号，旧版共享库与新版调用参数不兼容。
+
+在仓库根目录执行以下命令可使用本地 UDP 和 TCP 服务验证查询与应答校验。需要与子模块匹配的 Go 工具链和依赖。
+
+```sh
+libdir=native/adguardhome-ohos-lib
+work=$(mktemp -d)
+cp "$libdir"/third_party/AdGuardHome/go.mod "$libdir"/third_party/AdGuardHome/go.sum "$work/"
+cp "$libdir"/ohos/embed/dns_probe.go "$libdir"/tests/dns_probe_test.go "$work/"
+(cd "$work" && go test -timeout 35s -v dns_probe.go dns_probe_test.go)
+```
+
 ### Linux 对照测试
 
 使用单独的测试工作区，按同一份构建脚本生成 Linux 共享库。在仓库根目录执行下列命令。测试工作区的输出目录也叫 `openharmony-arm64`，不能把生成的 Linux 文件装进应用。

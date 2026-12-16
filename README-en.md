@@ -9,12 +9,12 @@
 ![OpenHarmony](https://img.shields.io/badge/OpenHarmony-App-blue)
 ![ArkTS](https://img.shields.io/badge/ArkTS-C%2B%2B%20Bridge-6f42c1)
 ![AdGuardHome](https://img.shields.io/badge/AdGuardHome-v0.107.64-2ea44f)
-![Version](https://img.shields.io/badge/Version-v0.2.3-orange)
+![Version](https://img.shields.io/badge/Version-v0.2.4-orange)
 ![License](https://img.shields.io/badge/License-GPL--3.0--only-red)
 
 `home_cloud_shield` is a local DNS filtering app for **HarmonyOS 6.0+**: it intercepts DNS traffic through a **local VPN** or a **pure DNS proxy**, blocks ad and tracking domains with **AdGuard-style rules**, and ships a **dual filtering engine** (lightweight / full AdGuardHome).
 
-Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **v0.2.3** ([Changelog](#changelog))
+Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **v0.2.4** ([Changelog](#changelog))
 
 ## Table of Contents
 
@@ -41,6 +41,7 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 - **Both engines** support cached online subscriptions with preview, refresh and validation.
 - **Full mode** adds a separate DNS rewrite settings page, advanced DNS settings and the AdGuardHome dashboard.
 - **Logs and stats**: SQLite-backed persistent DNS query log; "allowed / blocked" counters accumulate across restarts; tapping a card jumps straight to the matching filtered list; plus domain rankings, debug logs, and a **persistent status-bar notification** (live Blocked / Allowed / Total counts, off by default to save battery).
+- **DNS latency** Open Me → Protection → DNS resolution and select the servers to test. Each server gets three queries for `example.com`. The app shows the median latency, skips domain-specific routes and tests the default server if none are selected. Only “Sort by latency” saves a new order. Optional retesting on network changes runs while this screen is open. The full engine still uses its configured query strategy.
 - **More**: custom upstream DNS (IP presets AliDNS / DNSPod / Baidu / AdGuard, plus DoH / DoT and other encrypted upstreams on the full engine), **automatic upstream that follows the system / router** (VPN mode), background keep-alive (audio / location / data transfer), an immersive blurred title bar, light/dark theme, and instant in-app switching between Simplified Chinese / English / Traditional Chinese.
 
 ## Screenshots
@@ -51,30 +52,13 @@ Project URL: <https://github.com/Tlntin/home-cloud-shield> | Current version: **
 
 ## Get and Install
 
-**Huawei AppGallery invitation tests** (Chinese mainland)
+**AppTest invitations** (Chinese mainland)
 
-| Version | Invitation link | Test ends (Beijing time) |
-| --- | --- | --- |
-| v0.2.3 (latest) | [Join the v0.2.3 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44&invitationCode=56zMSsvLM0t) | March 14, 2027 at 22:15 |
-| v0.2.2 | [Join the v0.2.2 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899&invitationCode=56zMSsvLM0t) | March 14, 2027 at 18:40 |
-| v0.2.1 | [Join the v0.2.1 invitation test](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb&invitationCode=56zMSsvLM0t) | March 14, 2027 at 14:00 |
+Future test builds of Home Cloud Shield will use the same AppTest link. Open <https://appgallery.huawei.com/apptest/AVjb9ObxjuW> on your HarmonyOS device and follow the prompts to join.
 
-If the **latest version** shows **“Task has ended” (任务已结束)** or **“Task has not started” (任务未开始)**, the test may be awaiting approval or its scheduled start. Try again later or use the previous version.
+If you don't have AppTest, install it from AppGallery and open the link again. In newer builds, you can also tap **Me → Join beta**.
 
-All three versions use the same invitation code. It is valid for **30 days** and expires on **January 13, 2027 at 15:50** Beijing time. If it expires, please [open an issue](https://github.com/Tlntin/home-cloud-shield/issues/new?title=Expired%20invitation%20code) to request a new code.
-
-<details>
-<summary>Show the invitation code and how to build a link</summary>
-
-All three links include the invitation code `56zMSsvLM0t`. If prompted, enter this code.
-
-To build a link manually, append `&invitationCode=56zMSsvLM0t` to the [v0.2.3 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=49f4e0cf5e9803374a6bd115ce021c44), the [v0.2.2 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=f5ba2a46f1e65dd92dc31e841e999899), or the [v0.2.1 test URL](https://appgallery.huawei.com/link/invite-test-wap?taskId=21e914eade5d90bd4be876badd8621fb).
-
-```text
-https://appgallery.huawei.com/link/invite-test-wap?taskId=TASK_ID&invitationCode=INVITATION_CODE
-```
-
-</details>
+Visit [GitHub Issues](https://github.com/Tlntin/home-cloud-shield/issues) to browse reports, report a bug or suggest a feature.
 
 Grab a package from **Releases**: <https://github.com/Tlntin/home-cloud-shield/releases>
 
@@ -103,6 +87,10 @@ Auto-Installer is a free, cross-platform HarmonyOS app deployment and debugging 
 
 ## Changelog
 
+[Join the invitation test via AppTest](https://appgallery.huawei.com/apptest/AVjb9ObxjuW)
+
+**v0.2.4 adds one-tap DNS latency tests.** Compare servers, sort by latency or enable retesting when the network changes on the DNS screen. Cold starts open Home. Me now includes permanent AppTest and GitHub feedback links. [Full changelog](./docs/CHANGELOG-0.2.4.md)
+
 **v0.2.3 fixes connection failures after extended use of Full VPN.** It reduces background CPU activity and improves DNS and IPv6 recovery after network changes. [Full changelog](./docs/CHANGELOG-0.2.3.md)
 
 **v0.2.2 fixes missed blocks in Full VPN.** Even when an app uses a cached IP address, both DNS engines now check hostnames visible in HTTP requests and TLS handshakes. This check requires no certificate. [Full changelog](./docs/CHANGELOG-0.2.2.md)
@@ -116,7 +104,7 @@ Version **v0.1.4** (2026-11-28) improves custom rule editing and the landscape t
 - Edit imported rules individually or as text, with live previews and labeled comments.
 - On landscape tablets, the system dialog places the editor and live preview side by side, with Save and Update actions in the top right.
 
-Full bilingual changelogs: [v0.2.3](./docs/CHANGELOG-0.2.3.md) | [v0.2.2](./docs/CHANGELOG-0.2.2.md) | [v0.2.1](./docs/CHANGELOG-0.2.1.md) | [v0.2.0](./docs/CHANGELOG-0.2.0.md) | [v0.1.4](./docs/CHANGELOG-0.1.4.md) | [v0.1.3](./docs/CHANGELOG-0.1.3.md) | [v0.1.2](./docs/CHANGELOG-0.1.2.md) | [v0.1.1](./docs/CHANGELOG-0.1.1.md) | [v0.1.0](./docs/CHANGELOG-0.1.0.md) | [v0.0.9](./docs/CHANGELOG-0.0.9.md) | [v0.0.8](./docs/CHANGELOG-0.0.8.md) | [v0.0.7](./docs/CHANGELOG-0.0.7.md) | [v0.0.6](./docs/CHANGELOG-0.0.6.md) | [v0.0.5](./docs/CHANGELOG-0.0.5.md) | [v0.0.4](./docs/CHANGELOG-0.0.4.md) | [v0.0.3 and earlier](./docs/CHANGELOG-0.0.3.md)
+Full bilingual changelogs: [v0.2.4](./docs/CHANGELOG-0.2.4.md) | [v0.2.3](./docs/CHANGELOG-0.2.3.md) | [v0.2.2](./docs/CHANGELOG-0.2.2.md) | [v0.2.1](./docs/CHANGELOG-0.2.1.md) | [v0.2.0](./docs/CHANGELOG-0.2.0.md) | [v0.1.4](./docs/CHANGELOG-0.1.4.md) | [v0.1.3](./docs/CHANGELOG-0.1.3.md) | [v0.1.2](./docs/CHANGELOG-0.1.2.md) | [v0.1.1](./docs/CHANGELOG-0.1.1.md) | [v0.1.0](./docs/CHANGELOG-0.1.0.md) | [v0.0.9](./docs/CHANGELOG-0.0.9.md) | [v0.0.8](./docs/CHANGELOG-0.0.8.md) | [v0.0.7](./docs/CHANGELOG-0.0.7.md) | [v0.0.6](./docs/CHANGELOG-0.0.6.md) | [v0.0.5](./docs/CHANGELOG-0.0.5.md) | [v0.0.4](./docs/CHANGELOG-0.0.4.md) | [v0.0.3 and earlier](./docs/CHANGELOG-0.0.3.md)
 
 ## Engines and Network Modes
 

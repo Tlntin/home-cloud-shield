@@ -65,7 +65,7 @@ fi
 
 # The OHOS embedding/export sources live in this repo (outside the submodule)
 # so the corresponding source is tracked and the build is reproducible.
-for f in image_filter.go https_paths.go lite_rules.go lite_filter.go lite_reply.go main_ohos_c_shared.go full_tunnel_ohos.go embed_ohos.go reset_dnsforward_ohos.go; do
+for f in dns_probe.go image_filter.go https_paths.go lite_rules.go lite_filter.go lite_reply.go main_ohos_c_shared.go full_tunnel_ohos.go embed_ohos.go reset_dnsforward_ohos.go; do
   [[ -f "$EMBED_DIR/$f" ]] || { echo "[build] missing custom source: $EMBED_DIR/$f" >&2; exit 1; }
 done
 
@@ -89,6 +89,7 @@ for file in filtering/filtering querylog/qlog querylog/querylogfile stats/stats 
 done
 cat > "$overlay/overlay.json" <<EOF
 {"Replace":{
+  "dns_probe.go":"$EMBED_DIR/dns_probe.go",
   "image_filter.go":"$EMBED_DIR/image_filter.go",
   "https_paths.go":"$EMBED_DIR/https_paths.go",
   "lite_rules.go":"$EMBED_DIR/lite_rules.go",
