@@ -11433,13 +11433,13 @@ struct Index {
   }
 
   @Builder
-  private RequestMetric(label: string, value: string, tint: string, open: () => void) {
+  private RequestMetric(label: string, value: () => string, tint: string, open: () => void) {
     Column({ space: 4 }) {
       Row({ space: 5 }) {
         Circle({ width: 6, height: 6 }).fill(tint)
         Text(label).fontSize(12).minFontSize(9).maxFontSize(12).maxLines(1).fontColor(this.secondaryTextColor())
       }
-      Text(value).fontSize(20).minFontSize(11).maxFontSize(20).maxLines(1)
+      Text(value()).fontSize(20).minFontSize(11).maxFontSize(20).maxLines(1)
         .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
         .fontWeight(FontWeight.Bold).fontColor(this.primaryTextColor())
     }
@@ -11450,17 +11450,17 @@ struct Index {
   @Builder
   private RequestMetrics(dns: boolean) {
     Row({ space: 10 }) {
-      this.RequestMetric(this.t('allowedTag'), this.formatCount(dns ? this.displayAllowed() : this.networkActivityCount(false)),
+      this.RequestMetric(this.t('allowedTag'), () => this.formatCount(dns ? this.displayAllowed() : this.networkActivityCount(false)),
         this.accentGreenTone(), () => {
           if (dns) { this.openDnsSheetWithFilter('allowed'); } else { this.openRequestHistory('allowed'); }
         })
       Divider().vertical(true).height(30).color(this.cardBorderTone())
-      this.RequestMetric(this.t('blockedTag'), this.formatCount(dns ? this.displayBlocked() : this.networkActivityCount(true)),
+      this.RequestMetric(this.t('blockedTag'), () => this.formatCount(dns ? this.displayBlocked() : this.networkActivityCount(true)),
         this.isDarkModeActive() ? '#FF91A0' : '#E25472', () => {
           if (dns) { this.openDnsSheetWithFilter('blocked'); } else { this.openRequestHistory('blocked'); }
         })
       Divider().vertical(true).height(30).color(this.cardBorderTone())
-      this.RequestMetric(this.tri('Traffic', '流量', '流量'), dns ? this.formatBytes(this.querySummary.totalDnsBytes) :
+      this.RequestMetric(this.tri('Traffic', '流量', '流量'), () => dns ? this.formatBytes(this.querySummary.totalDnsBytes) :
         this.networkTraffic, this.accentBlueTone(), () => {
           if (dns) { this.openDnsSheetWithFilter('all'); } else { this.openRequestHistory(); }
         })
@@ -13048,18 +13048,18 @@ struct Index {
       this.MeLink({ name: ME_PAGE_DNS, icon: $r('sys.symbol.link'),
         description: this.tri('Upstream DNS, cache and rewrites', '上游、缓存与 DNS 重写', '上游、快取與 DNS 重寫') })
       Divider().color(this.cardBorderTone())
-      Row({ space: 10 }) {
+      Row({ space: 12 }) {
         this.MeLinkIcon($r('sys.symbol.gearshape'))
         Text(this.tri('Filtering engine', '过滤引擎', '過濾引擎'))
           .layoutWeight(1)
-          .fontSize(14)
+          .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.primaryTextColor())
         this.EngineModePicker(36)
       }
       .width('100%')
       .constraintSize({ minHeight: 56 })
-      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      .padding({ left: 16, right: 16, top: 8, bottom: 8 })
       Divider().color(this.cardBorderTone())
       this.MeLink({ name: ME_PAGE_WEB, icon: $r('sys.symbol.doc_text'),
         description: this.tri('Web service, port and dashboard', 'Web 服务、端口与面板入口', 'Web 服務、連接埠與面板入口') })
