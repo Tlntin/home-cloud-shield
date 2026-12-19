@@ -2,6 +2,7 @@
 
 #include <condition_variable>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mutex>
 #include <pthread.h>
 #include <thread>
@@ -14,6 +15,7 @@
 extern "C" int hev_socks5_tunnel_main_from_str(const unsigned char *, unsigned int, int);
 extern "C" void hev_socks5_tunnel_quit();
 extern "C" void shield_tun_set_ready_callback(void (*)());
+extern "C" void shield_tun_health(unsigned *, size_t *, size_t *, unsigned *, unsigned *, unsigned *, unsigned *, unsigned *);
 #endif
 
 namespace {
@@ -56,6 +58,11 @@ bool ready = false;
 bool exited = false;
 int exitCode = 0;
 int64_t finishedCpuMs = 0;
+#ifdef HAVE_APP_TUNNEL
+unsigned lastPollState = 0;
+size_t lastPacketCount = 0;
+int64_t lastCheckMs = -1;
+#endif
 
 int64_t ClockMillis(clockid_t clock)
 {
@@ -91,6 +98,37 @@ bool FullTunnelRunning()
 {
     std::lock_guard<std::mutex> lock(stateMutex);
     return ready && !exited;
+}
+
+std::string FullTunnelHealth()
+{
+#ifdef HAVE_APP_TUNNEL
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (!ready && !exited) {
+        return " tun=inactive";
+    }
+    unsigned sessions, backoffs, errors, lastError, pollState, pollError;
+    size_t tx, rx;
+    shield_tun_health(&sessions, &tx, &rx, &backoffs, &errors, &lastError, &pollState, &pollError);
+    const auto now = ClockMillis(CLOCK_MONOTONIC);
+    const bool comparable = lastCheckMs >= 0 && now - lastCheckMs >= 30000;
+    const bool noPackets = comparable && tx + rx == lastPacketCount;
+    const char *loop = exited ? "exited" : (pollState & 1) ? "waiting" :
+        noPackets && pollState == lastPollState ? "stall_suspected" : "active";
+    if (lastCheckMs < 0 || comparable) {
+        lastCheckMs = now;
+        lastPacketCount = tx + rx;
+        lastPollState = pollState;
+    }
+    return (exited ? " tun_exit_code=" + std::to_string(exitCode) : std::string(" tun=running")) +
+        " tun_loop=" + loop + " tun_polls=" + std::to_string(pollState >> 1) +
+        " tun_poll_errno=" + std::to_string(pollError) +
+        " tun_sessions=" + std::to_string(sessions) + " tun_tx_packets=" + std::to_string(tx) +
+        " tun_rx_packets=" + std::to_string(rx) + " tun_backoffs=" + std::to_string(backoffs) +
+        " tun_read_errors=" + std::to_string(errors) + " tun_last_errno=" + std::to_string(lastError);
+#else
+    return " tun=unavailable";
+#endif
 }
 
 // Cumulative across TUN replacements. Only sampled alongside process CPU.
@@ -148,6 +186,12 @@ std::string StartFullTunnel(int fd, const std::string &ipv4, const std::string &
     if (ownedFd < 0) {
         return "Could not duplicate the app tunnel file descriptor.";
     }
+    // The cooperative scheduler only gets control back when read returns EAGAIN.
+    const int flags = fcntl(ownedFd, F_GETFL);
+    if (flags < 0 || fcntl(ownedFd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(ownedFd);
+        return "Could not enable nonblocking TUN I/O.";
+    }
     char *relayRules = const_cast<char *>(rules.c_str());
     char *relayLog = const_cast<char *>(logPath.c_str());
     const int block = blockIPv6 ? 1 : 0;
@@ -166,6 +210,9 @@ std::string StartFullTunnel(int fd, const std::string &ipv4, const std::string &
     std::unique_lock<std::mutex> lock(stateMutex);
     ready = false;
     exited = false;
+#ifdef HAVE_APP_TUNNEL
+    lastCheckMs = -1;
+#endif
     core.setReady(OnReady);
     try {
         worker = std::thread([config, ownedFd]() {

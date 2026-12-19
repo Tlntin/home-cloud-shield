@@ -2,6 +2,8 @@ import { advancedResolver, DEFAULT_RESOLVER, dnsCards, DnsServer, moveResolverUp
   effectiveResolvers, resolverList, selectedResolvers, probeBootstrap, probeTargets, rankResolvers,
   ResolverLatency } from '../data/DnsServers';
 import { VpnLaunchState } from '../data/VpnLaunchState';
+import { recoverableVpnFailure, VPN_BACKGROUND_CHECK_MS, VPN_BACKGROUND_STALE_MS, vpnHealth,
+  VpnHeartbeat, vpnStoppedSince } from '../data/VpnHealth';
 import { probeResolver } from '../data/DnsProbe';
 import { ConfigRedirect, DnsRewriteRule, mergeDnsRewrites } from '../data/DnsRewrites';
 import { observePageWindow } from '../components/PageWindow';
@@ -30,6 +32,7 @@ import { formatHTTPSURLRule, HTTPSInspectionMigration, NetworkRequestActivity, m
 import { RequestIndex, RequestQuery } from '../data/NetworkHistoryDb';
 import { exportRequestHistory, readRequestPage, RequestPage, RequestResult } from '../data/NetworkHistory';
 import { writeDebugHistory } from '../data/DebugLogExport';
+import { debugVersion } from '../data/DebugVersion';
 import { dnsLogDb, DnsLogRow, DnsLogSummary } from '../data/DnsLogDb';
 import { dnsStats } from '../data/DnsStats';
 import {
@@ -676,12 +679,9 @@ interface NativeStats {
   lastError: string;
 }
 
-interface StatusSnapshot {
+interface StatusSnapshot extends VpnHeartbeat {
   httpsRulesSignature?: string;
-  phase: string;
-  running: boolean;
   note: string;
-  updatedAt: string;
   tunFd: number;
   nativeStats: NativeStats;
   // Resolver actually in use (newline-joined) + whether auto-derived. Optional
@@ -1294,6 +1294,11 @@ struct Index {
   @State windowHeightVp: number = 0;
 
   private refreshTimer: number = -1;
+  private vpnHealthTimer: number = -1;
+  private vpnHealthReason: string = 'unknown';
+  private vpnHealthEvidence: string = '';
+  private vpnManuallyStopped: boolean = false;
+  private vpnHealthySince: number = 0;
   // DNS query-log RDB ingestion state. The native layer keeps appending jsonl;
   // we incrementally ingest new lines into SQLite (DnsLogDb) and query it. Offsets
   // are BYTE offsets into the log file (only the appended tail is read each tick,
@@ -1400,6 +1405,7 @@ struct Index {
   private continuousTaskListenersOn: boolean = false;
   private accessTokenId: number = -1;
   private avPlayer?: media.AVPlayer;
+  private audioRelease?: Promise<void>;
   private audioSessionManager?: audio.AudioSessionManager;
   private locationListening: boolean = false;
   private releaseWindow?: () => void;
@@ -4293,6 +4299,7 @@ struct Index {
   }
 
   private resetNetworkModeIntent(): void {
+    this.stopVpnHealthTimer();
     this.autoStartPending = false;
     // The watchdog must not restart the previous mode's service after a switch.
     this.vpnDesiredRunning = false;
@@ -5594,7 +5601,7 @@ struct Index {
     this.writeNotifyConfigFile();
     this.ensureRuleProfilesInitialized();
     this.migrateLegacyHTTPSRules();
-    this.autoStartPending = this.autoStartFilterEnabled;
+    this.autoStartPending = this.autoStartFilterEnabled && !vpnLaunch.manualStopPending;
     this.applyTheme(this.themeMode);
     this.releaseWindow = observePageWindow(this.getHostContext(), (win) => this.updateWindowAvoidPadding(win));
     if (this.keepAliveStatusText.length === 0) {
@@ -5623,6 +5630,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.pageDisposed = true;
+    this.stopVpnHealthTimer();
     this.autoStartPending = false;
     this.releaseWindow?.();
     this.releaseWindow = undefined;
@@ -5649,6 +5657,7 @@ struct Index {
   // the VPN extension drop its status pump to the slow idle heartbeat.
   onPageShow(): void {
     this.pageVisible = true;
+    this.stopVpnHealthTimer();
     this.showPendingLinkNotice();
     this.uiWatchSinceMs = Date.now();
     this.touchUiWatch(true);
@@ -5661,6 +5670,35 @@ struct Index {
     this.pageVisible = false;
     this.resetProbe();
     this.stopRefreshTimer();
+    this.startVpnHealthTimer();
+  }
+
+  // Leave ui_watch untouched and skip the UI log/database refresh in the
+  // background. Timers can be suspended by the OS, so resume checks immediately.
+  private startVpnHealthTimer(): void {
+    if (this.vpnHealthTimer >= 0 || this.pageDisposed || this.pageVisible || this.proxyModeEnabled ||
+      (!this.vpnDesiredRunning && !this.launchStatusPending) || this.vpnManuallyStopped) {
+      return;
+    }
+    this.vpnHealthTimer = setInterval(() => {
+      if (this.pageVisible || this.pageDisposed || this.proxyModeEnabled ||
+        (!this.vpnDesiredRunning && !this.launchStatusPending) ||
+        this.vpnManuallyStopped || this.autoRestartGaveUp) {
+        this.stopVpnHealthTimer();
+        return;
+      }
+      if (!this.busy && !this.stopping && !this.autoRestarting) {
+        this.refreshStatus();
+        this.checkAutoRestart();
+      }
+    }, VPN_BACKGROUND_CHECK_MS);
+  }
+
+  private stopVpnHealthTimer(): void {
+    if (this.vpnHealthTimer >= 0) {
+      clearInterval(this.vpnHealthTimer);
+      this.vpnHealthTimer = -1;
+    }
   }
 
   private startRefreshTimer(): void {
@@ -5728,6 +5766,7 @@ struct Index {
       this.rulesFilePath,
       this.queryLogFilePath
     );
+    this.appendDebugLog(`==/vpn_ui/app_version/ ${debugVersion()}`);
     this.appendDebugLog(
       `==/vpn_ui/runtime_files/ status=${this.statusFilePath} rules=${this.rulesFilePath} query=${this.queryLogFilePath}`
     );
@@ -6424,8 +6463,12 @@ struct Index {
   // automatically with exponential backoff instead of silently staying down
   // (e.g. after the system reclaimed the extension in the background).
   private checkAutoRestart(): void {
-    if (this.busy || this.stopping || this.autoRestarting
+    if (this.pageDisposed || this.busy || this.stopping || this.autoRestarting
       || this.launchStatusPending || this.showFirstRunDisclaimer) {
+      return;
+    }
+    if (!this.proxyModeEnabled && (this.vpnManuallyStopped || vpnLaunch.pendingStart !== undefined ||
+      vpnLaunch.pendingStop !== undefined)) {
       return;
     }
     if (this.activeRunning()) {
@@ -6435,11 +6478,20 @@ struct Index {
         this.dnsProxyDesiredRunning = true;
       } else {
         this.vpnDesiredRunning = true;
+        this.startVpnHealthTimer();
+        // A single good heartbeat between crashes must not reset the retry cap.
+        if (this.vpnHealthySince === 0) {
+          this.vpnHealthySince = Date.now();
+        }
+        if (Date.now() - this.vpnHealthySince < 2 * VPN_BACKGROUND_CHECK_MS) {
+          return;
+        }
       }
       this.autoRestartAttempts = 0;
       this.autoRestartGaveUp = false;
       return;
     }
+    this.vpnHealthySince = 0;
     const desired: boolean = this.proxyModeEnabled ? this.dnsProxyDesiredRunning : this.vpnDesiredRunning;
     if (!desired) {
       return;
@@ -6452,6 +6504,12 @@ struct Index {
     if (Date.now() - requestedAt < START_SETTLE_GRACE_MS) {
       return;
     }
+    if (!this.proxyModeEnabled && !recoverableVpnFailure(this.vpnHealthReason)) {
+      if (this.vpnHealthReason === 'stopped' || this.vpnHealthReason === 'setup_error') {
+        this.endVpnMonitoring(false);
+      }
+      return;
+    }
     if (!this.proxyModeEnabled && (this.status.phase === 'starting' || this.status.phase === 'creating'
       || this.status.phase === 'stopping')) {
       return;
@@ -6461,6 +6519,9 @@ struct Index {
         this.autoRestartGaveUp = true;
         this.appendDebugLog('==/vpn_ui/auto_restart_gave_up/');
         this.keepAliveStatusText = this.t('autoRestartGaveUp');
+        if (!this.proxyModeEnabled) {
+          this.endVpnMonitoring(true);
+        }
       }
       return;
     }
@@ -6473,10 +6534,12 @@ struct Index {
     this.lastAutoRestartAt = now;
     this.autoRestartAttempts += 1;
     const mode: string = this.proxyModeEnabled ? 'proxy' : 'vpn';
-    this.appendDebugLog(`==/vpn_ui/auto_restart/ mode=${mode} attempt=${this.autoRestartAttempts} phase=${this.status.phase}`);
+    const reason = this.proxyModeEnabled ? 'proxy_exited' : this.vpnHealthReason;
+    this.appendDebugLog(`==/vpn_ui/auto_restart/ mode=${mode} attempt=${this.autoRestartAttempts} phase=${this.status.phase} reason=${reason} background=${!this.pageVisible}`);
     this.keepAliveStatusText = this.t('autoRestartAttempt', `${this.autoRestartAttempts}`);
     this.autoRestarting = true;
-    const task: Promise<void> = this.proxyModeEnabled ? this.startDnsProxy(true) : this.startVpn(true);
+    const task: Promise<void> = this.proxyModeEnabled ? this.startDnsProxy(true) :
+      this.startVpn(true, false, this.vpnHealthEvidence);
     task.catch((err: BusinessError) => {
       this.appendDebugLog(`==/vpn_ui/auto_restart_error/ ${this.errorMessage(err)}`);
     }).finally(() => {
@@ -6484,7 +6547,24 @@ struct Index {
     });
   }
 
+  private endVpnMonitoring(gaveUp: boolean): void {
+    this.vpnDesiredRunning = false;
+    this.stopVpnHealthTimer();
+    if (this.dnsProxyRunning || (!this.keepAliveRunning && this.continuousTaskId < 0)) {
+      return;
+    }
+    // Keep a new start from reusing a continuous task midway through shutdown.
+    this.busy = true;
+    this.stopLongTaskKeepAlive(!gaveUp).catch((err: BusinessError) => {
+      this.appendDebugLog(`==/vpn_ui/keepalive_stop_error/ ${this.errorMessage(err)}`);
+    }).finally(() => {
+      this.busy = false;
+    });
+  }
+
   private refreshStatus(): void {
+    this.vpnHealthReason = 'unknown';
+    this.vpnHealthEvidence = '';
     const raw = this.readTextFile(this.statusFilePath);
     try {
       const missing = raw.trim().length === 0;
@@ -6499,6 +6579,15 @@ struct Index {
         startPhase ? vpnLaunch.requestedAt : 0);
       const staleTransition = transition && (transitionSince === 0 || now - transitionSince >= START_SETTLE_GRACE_MS);
       const staleRunning = this.isStaleRunningSnapshot(snapshot);
+      if (!this.proxyModeEnabled && !missing) {
+        const stale = staleRunning || staleTransition;
+        const pid = snapshot.extensionPid ?? -1;
+        const state: number = (stale || snapshot.phase === 'error') && pid > 1 ? vpnclientbridge.processState(pid) : -1;
+        this.vpnHealthReason = vpnHealth(snapshot, stale, state);
+        if (recoverableVpnFailure(this.vpnHealthReason)) {
+          this.vpnHealthEvidence = raw;
+        }
+      }
       if (missing || staleRunning || staleTransition) {
         this.launchStatusPending = false;
         this.suppressRuntimeArtifacts = true;
@@ -6507,7 +6596,7 @@ struct Index {
         // could overwrite a fresh heartbeat arriving during foreground resume.
         if (this.vpnDesiredRunning && !this.busy && this.lastStatusIssueStamp !== snapshot.updatedAt) {
           this.lastStatusIssueStamp = snapshot.updatedAt;
-          this.appendDebugLog(`==/vpn_ui/status_unavailable/ missing=${missing} phase=${snapshot.phase} updated=${snapshot.updatedAt} age_ms=${now - updatedAt}`);
+          this.appendDebugLog(`==/vpn_ui/status_unavailable/ missing=${missing} phase=${snapshot.phase} updated=${snapshot.updatedAt} age_ms=${now - updatedAt} pid=${snapshot.extensionPid ?? -1} reason=${this.vpnHealthReason} background=${!this.pageVisible}`);
         }
       } else if (this.isPendingLaunchSnapshot(snapshot)) {
         // Unconfirmed pre-launch "running": don't trust it (a killed session's
@@ -6557,6 +6646,8 @@ struct Index {
       }
       this.errorText = '';
     } catch (err) {
+      this.vpnHealthReason = 'unknown';
+      this.vpnHealthEvidence = '';
       this.errorText = this.errorMessage(err);
       hilog.error(DOMAIN, TAG, '==/vpn_ui/status_parse_error/ %{public}s', this.errorText);
     }
@@ -6957,7 +7048,7 @@ struct Index {
     }
   }
 
-  private async startVpn(auto: boolean = false, restart: boolean = false): Promise<void> {
+  private async startVpn(auto: boolean = false, restart: boolean = false, evidence: string = ''): Promise<void> {
     if (this.pageDisposed || this.busy ||
       (!this.status.running && Date.now() - vpnLaunch.requestedAt < START_SETTLE_GRACE_MS)) {
       return;
@@ -6984,17 +7075,60 @@ struct Index {
       return;
     }
     const seq = vpnLaunch.claim();
+    this.vpnManuallyStopped = false;
     this.busy = true;
     this.errorText = '';
     const wasRunning: boolean = this.status.running;
     const recoverTimedOutStart = this.vpnStartTimedOut;
     this.vpnStartTimedOut = false;
     try {
-      if (restart && wasRunning) {
-        await vpnExtension.stopVpnExtensionAbility(this.buildVpnWant());
-      } else if ((recoverTimedOutStart || vpnLaunch.pendingStart !== undefined) && !wasRunning) {
+      // A timed-out cleanup can still stop the next extension. Wait before
+      // issuing any further stop or start, including on a newly created page.
+      const pendingStop = vpnLaunch.pendingStop;
+      if (pendingStop !== undefined) {
+        if (!(await this.waitForVpnRequest(pendingStop))) {
+          this.appendDebugLog('==/vpn_ui/start_wait_stop_timeout/');
+          this.showPermissionProbeTimeout();
+          return;
+        }
+        if (this.pageDisposed || !vpnLaunch.owns(seq) || vpnLaunch.pendingStart !== undefined ||
+          (!wasRunning && this.status.running)) {
+          return;
+        }
+      }
+      if (evidence.length > 0) {
+        if (!this.vpnDesiredRunning || this.proxyModeEnabled || this.readTextFile(this.statusFilePath) !== evidence) {
+          return;
+        }
+        // A failed worker can leave a live extension instance after teardown.
+        // Release that instance so the system delivers onCreate on recovery.
+        const failed = JSON.parse(evidence) as VpnHeartbeat;
+        const state: number = vpnclientbridge.processState(failed.extensionPid ?? -1);
+        if (state < 0 || (state === 1 && this.vpnHealthReason === 'process_gone')) {
+          this.appendDebugLog('==/vpn_ui/recovery_cancelled/ process_unconfirmed');
+          return;
+        }
+        if (state === 1) {
+          try {
+            const stop = vpnLaunch.trackStop(vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
+            if (!(await this.waitForVpnRequest(stop))) {
+              this.appendDebugLog('==/vpn_ui/recovery_stop_timeout/');
+              return;
+            }
+          } catch (err) {
+            this.appendDebugLog(`==/vpn_ui/recovery_stop_error/ ${this.errorMessage(err)}`);
+            if (vpnclientbridge.processState(failed.extensionPid ?? -1) !== 0) {
+              return;
+            }
+          }
+        }
+      } else if (restart && wasRunning) {
+        await vpnLaunch.trackStop(vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
+      } else if (pendingStop === undefined && (recoverTimedOutStart || vpnLaunch.pendingStart !== undefined) &&
+        !wasRunning) {
         try {
-          const stopped = await this.waitForVpnRequest(vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
+          const stop = vpnLaunch.trackStop(vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
+          const stopped = await this.waitForVpnRequest(stop);
           if (!stopped) {
             this.vpnStartTimedOut = true;
             this.appendDebugLog('==/vpn_ui/start_recovery_stop_timeout/');
@@ -7030,22 +7164,18 @@ struct Index {
       // baseline against nat=0: the extension shows cumulative + native from the
       // first query, with no stale-session transient.
       this.writeNotifyCountsBaseline(0, 0);
-      if (this.persistentNotificationEnabled) {
+      if (this.persistentNotificationEnabled && this.pageVisible && evidence.length === 0) {
         await this.ensureNotificationPermission();
-      }
-      if (this.pageDisposed || !vpnLaunch.owns(seq)) {
-        return;
-      }
-      // A sequence check can prevent a late probe from issuing a stop, but
-      // cannot cancel a stop the system has already accepted.
-      if (vpnLaunch.probeStop !== undefined && !(await this.waitForVpnRequest(vpnLaunch.probeStop))) {
-        this.appendDebugLog('==/vpn_ui/start_wait_probe_stop_timeout/');
-        this.showPermissionProbeTimeout();
-        return;
       }
       // While waiting for notification permission or probe teardown, the
       // extension may have confirmed that it is already running.
-      if (this.pageDisposed || !vpnLaunch.owns(seq) || (!wasRunning && this.status.running)) {
+      if (this.pageDisposed || !vpnLaunch.owns(seq) || vpnLaunch.pendingStop !== undefined ||
+        (!wasRunning && this.status.running)) {
+        return;
+      }
+      if (evidence.length > 0 && (!this.vpnDesiredRunning || this.proxyModeEnabled ||
+        this.readTextFile(this.statusFilePath) !== evidence)) {
+        this.appendDebugLog('==/vpn_ui/recovery_cancelled/ status_changed');
         return;
       }
       this.rulesDirty = false;
@@ -7056,13 +7186,24 @@ struct Index {
         this.rulesFilePath,
         this.queryLogFilePath
       );
-      this.appendDebugLog(`==/vpn_ui/start_request/ rules=${this.rulesFilePath} query=${this.queryLogFilePath}`);
+      this.appendDebugLog(`==/vpn_ui/start_request/ rules=${this.rulesFilePath} query=${this.queryLogFilePath} ${debugVersion()}`);
+      const issuedAt = Date.now();
       const startRequest = vpnExtension.startVpnExtensionAbility(this.buildVpnWant());
       vpnLaunch.trackStart(startRequest);
       if (!(await this.waitForVpnRequest(startRequest))) {
+        if (!vpnLaunch.owns(seq)) {
+          return;
+        }
         vpnLaunch.requestedAt = 0;
         this.vpnStartTimedOut = true;
         this.appendDebugLog('==/vpn_ui/start_api_timeout/');
+        // The timeout releases the UI, but the system request is still live.
+        // A delayed grant may be the only event delivered to a hidden page.
+        startRequest.then(() => this.acceptLateVpnStart(seq, issuedAt)).catch((err: BusinessError) => {
+          if (!this.pageDisposed && vpnLaunch.owns(seq)) {
+            this.appendDebugLog(`==/vpn_ui/late_start_error/ ${this.errorMessage(err)}`);
+          }
+        });
         return;
       }
       if (this.pageDisposed || !vpnLaunch.owns(seq)) {
@@ -7071,6 +7212,7 @@ struct Index {
       hilog.info(DOMAIN, TAG, '%{public}s', '==/vpn_ui/start_resolved/');
       this.appendDebugLog('==/vpn_ui/start_resolved/');
       this.vpnDesiredRunning = true;
+      this.startVpnHealthTimer();
       const requestMessage: string = wasRunning ? this.t('restartRequested') : this.t('startRequested');
       this.status = this.updatedStatus(
         'starting',
@@ -7099,7 +7241,34 @@ struct Index {
       }
     } finally {
       this.busy = false;
-      this.refreshAll();
+      if (this.pageVisible) {
+        this.refreshAll();
+      }
+    }
+  }
+
+  private async acceptLateVpnStart(seq: number, issuedAt: number): Promise<void> {
+    if (this.pageDisposed || !vpnLaunch.owns(seq) || this.stopping || this.vpnManuallyStopped ||
+      this.proxyModeEnabled || vpnLaunch.pendingStop !== undefined) {
+      return;
+    }
+    this.vpnStartTimedOut = false;
+    if (vpnStoppedSince(this.readTextFile(this.statusFilePath), issuedAt)) {
+      this.appendDebugLog('==/vpn_ui/late_start_ignored/ already_stopped');
+      this.endVpnMonitoring(false);
+      return;
+    }
+    this.appendDebugLog('==/vpn_ui/late_start_resolved/');
+    vpnLaunch.requestedAt = Date.now();
+    this.vpnDesiredRunning = true;
+    this.startVpnHealthTimer();
+    if (!this.busy && this.keepAliveModeList().length > 0 && this.continuousTaskId < 0) {
+      this.busy = true;
+      try {
+        await this.startLongTaskKeepAlive();
+      } finally {
+        this.busy = false;
+      }
     }
   }
 
@@ -7125,7 +7294,7 @@ struct Index {
       return;
     }
     this.appendDebugLog('==/vpn_ui/auto_start_permission_granted/');
-    await vpnLaunch.trackProbeStop(vpnExtension.stopVpnExtensionAbility(probe));
+    await vpnLaunch.trackStop(vpnExtension.stopVpnExtensionAbility(probe));
   }
 
   private async canEnableAutoStartFilter(): Promise<boolean> {
@@ -7136,7 +7305,7 @@ struct Index {
     this.busy = true;
     const seq = vpnLaunch.claim();
     try {
-      if (vpnLaunch.probeStop !== undefined && !(await this.waitForVpnRequest(vpnLaunch.probeStop))) {
+      if (vpnLaunch.pendingStop !== undefined && !(await this.waitForVpnRequest(vpnLaunch.pendingStop))) {
         this.showPermissionProbeTimeout();
         return false;
       }
@@ -7198,7 +7367,7 @@ struct Index {
     }
     // An earlier page has already requested startup. Don't prompt again if
     // the user rejects that request after the page has been recreated.
-    if (vpnLaunch.pendingStart !== undefined) {
+    if (vpnLaunch.pendingStart !== undefined || vpnLaunch.manualStopPending) {
       this.autoStartPending = false;
       return;
     }
@@ -7207,6 +7376,13 @@ struct Index {
     }
     this.autoStartPending = false;
     if (this.activeRunning() || this.stopping || this.busy) {
+      return;
+    }
+    if (!this.proxyModeEnabled && this.vpnHealthReason === 'heartbeat_stalled') {
+      // A still-live extension may resume or exit after launch. Preserve the
+      // user's intent without issuing another start while it is alive.
+      this.vpnDesiredRunning = true;
+      this.startVpnHealthTimer();
       return;
     }
     if (this.proxyModeEnabled) {
@@ -7225,6 +7401,9 @@ struct Index {
 
     this.autoStartPending = false;
     this.vpnDesiredRunning = false;  // user intent: stay down, no watchdog restart
+    this.vpnManuallyStopped = true;
+    this.stopVpnHealthTimer();
+    vpnLaunch.claim();
     vpnLaunch.requestedAt = 0;  // close the start-settle window
     this.vpnStartTimedOut = false;
     this.busy = true;
@@ -7241,8 +7420,9 @@ struct Index {
     try {
       hilog.info(DOMAIN, TAG, '%{public}s', '==/vpn_ui/stop_request/');
       this.appendDebugLog('==/vpn_ui/stop_request/');
-      await this.stopLongTaskKeepAlive(false);
-      await vpnExtension.stopVpnExtensionAbility(this.buildVpnWant());
+      const stop = this.stopLongTaskKeepAlive(false).then(() =>
+        vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
+      await vpnLaunch.trackStop(stop, true);
       hilog.info(DOMAIN, TAG, '%{public}s', '==/vpn_ui/stop_resolved/');
       this.appendDebugLog('==/vpn_ui/stop_resolved/');
       this.status = this.updatedStatus('stopping', this.t('stopping'));
@@ -7568,9 +7748,11 @@ struct Index {
         if (info.id !== this.continuousTaskId) {
           return;
         }
-        this.stopDataTransferProgress();
         this.continuousTaskId = -1;
         this.keepAliveRunning = false;
+        this.stopDataTransferProgress();
+        this.stopLocationPolling();
+        void this.stopSilentAudioPlayback();
         this.keepAliveStatusText = this.t('keepAliveCancelledBySystem');
       });
       backgroundTaskManager.on('continuousTaskSuspend', (info: backgroundTaskManager.ContinuousTaskSuspendInfo) => {
@@ -7720,8 +7902,14 @@ struct Index {
       if (this.audioKeepAliveEnabled) {
         await this.startSilentAudioPlayback();
       }
+      if (this.continuousTaskId !== taskInfo.continuousTaskId) {
+        return;
+      }
       if (this.locationKeepAliveEnabled) {
         await this.startLocationPolling();
+      }
+      if (this.continuousTaskId !== taskInfo.continuousTaskId) {
+        return;
       }
       this.keepAliveRunning = true;
       this.keepAliveStatusText = this.keepAliveModeSummary(true);
@@ -7734,36 +7922,45 @@ struct Index {
   }
 
   private async stopLongTaskKeepAlive(notify: boolean): Promise<void> {
-    this.stopDataTransferProgress();
-    await this.stopSilentAudioPlayback();
-    this.stopLocationPolling();
-    if (this.continuousTaskId < 0) {
-      this.keepAliveRunning = false;
-      if (notify) {
-        this.keepAliveStatusText = this.t('keepAliveOffStatus');
-      }
-      return;
-    }
-    try {
-      await backgroundTaskManager.stopBackgroundRunning(this.getHostContext());
-    } catch (_) {
-    }
+    const wasActive = this.continuousTaskId >= 0;
     this.continuousTaskId = -1;
     this.keepAliveRunning = false;
+    this.stopDataTransferProgress();
+    this.stopLocationPolling();
+    await this.stopSilentAudioPlayback();
+    if (wasActive) {
+      try {
+        await backgroundTaskManager.stopBackgroundRunning(this.getHostContext());
+        this.appendDebugLog('==/vpn_ui/keepalive_stopped/');
+      } catch (err) {
+        this.appendDebugLog(`==/vpn_ui/keepalive_stop_error/ ${this.errorMessage(err)}`);
+      }
+    }
     if (notify) {
       this.keepAliveStatusText = this.t('keepAliveOffStatus');
     }
-    this.appendDebugLog('==/vpn_ui/keepalive_stopped/');
   }
 
   private async startSilentAudioPlayback(): Promise<void> {
+    const owner = this.continuousTaskId;
     try {
-      if (this.avPlayer !== undefined) {
+      if (this.avPlayer !== undefined || this.audioRelease !== undefined) {
         await this.stopSilentAudioPlayback();
+      }
+      if (owner < 0 || owner !== this.continuousTaskId) {
+        return;
       }
       this.activateAudioMixMode();
       const player: media.AVPlayer = await media.createAVPlayer();
+      if (owner !== this.continuousTaskId) {
+        await player.release();
+        return;
+      }
+      this.avPlayer = player;
       player.on('stateChange', (state: string) => {
+        if (this.avPlayer !== player || owner !== this.continuousTaskId) {
+          return;
+        }
         if (state === 'initialized') {
           player.audioRendererInfo = {
             usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
@@ -7784,31 +7981,55 @@ struct Index {
       const context = this.getHostContext();
       const rawFd = context.resourceManager.getRawFdSync('silence.wav');
       player.fdSrc = { fd: rawFd.fd, offset: rawFd.offset, length: rawFd.length };
-      this.avPlayer = player;
     } catch (err) {
-      this.keepAliveStatusText = `Silent audio failed: ${this.errorMessage(err)}`;
+      if (owner === this.continuousTaskId) {
+        this.keepAliveStatusText = `Silent audio failed: ${this.errorMessage(err)}`;
+        await this.stopSilentAudioPlayback();
+      }
     }
   }
 
   private async restartSilentAudio(): Promise<void> {
+    const owner = this.continuousTaskId;
     await this.stopSilentAudioPlayback();
-    if (this.keepAliveRunning && this.audioKeepAliveEnabled) {
+    if (owner === this.continuousTaskId && this.keepAliveRunning && this.audioKeepAliveEnabled) {
       await this.startSilentAudioPlayback();
     }
   }
 
   private async stopSilentAudioPlayback(): Promise<void> {
-    if (this.avPlayer === undefined) {
-      this.deactivateAudioSession();
-      return;
+    if (this.audioRelease !== undefined) {
+      return this.audioRelease;
     }
-    try {
-      this.avPlayer.off('stateChange');
-      await this.avPlayer.release();
-    } catch (_) {
-    }
+    const player = this.avPlayer;
     this.avPlayer = undefined;
     this.deactivateAudioSession();
+    if (player === undefined) {
+      return;
+    }
+    // ResourceManager closes raw files by name. Do not reopen silence.wav
+    // until the previous player's asynchronous release and close have finished.
+    this.audioRelease = this.releaseSilentPlayer(player);
+    try {
+      await this.audioRelease;
+    } finally {
+      this.audioRelease = undefined;
+    }
+  }
+
+  private async releaseSilentPlayer(player: media.AVPlayer): Promise<void> {
+    try {
+      player.off('stateChange');
+    } catch (_) {
+    }
+    try {
+      await player.release();
+    } catch (_) {
+    }
+    try {
+      this.getHostContext().resourceManager.closeRawFdSync('silence.wav');
+    } catch (_) {
+    }
   }
 
   private async syncLongTaskKeepAlive(): Promise<void> {
@@ -8528,6 +8749,9 @@ struct Index {
       return true;
     }
     const now: number = Date.now();
+    if (!this.pageVisible) {
+      return now - updatedAtMs > VPN_BACKGROUND_STALE_MS;
+    }
     // A "running" snapshot stamped BEFORE this UI process launched is suspect.
     // A live extension idling at the slow heartbeat may legitimately be up to
     // IDLE_STATUS_HEARTBEAT_MS behind, so only a stamp older than that is

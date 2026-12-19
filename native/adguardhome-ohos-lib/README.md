@@ -21,6 +21,20 @@ native/adguardhome-ohos-lib/
 - `scripts/build_ohos_shared.sh`：构建 `.so` 并可复制到应用工程。
 - `scripts/update_third_party_adguardhome.sh`：切换上游版本。
 
+## TUN 线程诊断和回归测试
+
+更新 `ohos/embed/tun-health.patch` 后需用 `--with-tun` 重新构建 ARM64 库。桥接层读取 `shield_tun_health`，旧版预编译库缺少该接口。
+
+在仓库根目录用 Linux 或 WSL 运行 `bash native/adguardhome-ohos-lib/scripts/build_tun_ohos.sh --test-linux`。脚本下载固定版本源码，应用与正式构建相同的补丁，在临时目录测试空闲等待、轮询连续失败、无数据频繁唤醒、持续 EOF、单次空读后恢复、持续收包时停止和 100 次重启，不覆盖应用内的库。
+
+排查时对照同一隧道两次 `power_sample` 的增量。重建隧道会重置包数、会话和轮询计数。
+
+- `tun_loop=waiting` 说明采样时线程在等待事件。长时间没有包且调度计数不变、线程也没有等待事件时，记录 `stall_suspected`，需结合系统栈确认。
+- `tun_backoffs` 持续增加说明在无收发进展时频繁唤醒。`tun_read_errors` 和 `tun_last_errno` 记录读取失败次数和最近一次错误码，空读的错误码为 0。
+- `tun_poll_errno` 记录最近一次轮询错误码，忽略信号中断。连续 5 次轮询失败时，调度器直接唤醒停止任务，避免因无法收到停止事件而挂起。
+- `tun_sessions` 统计活跃的 TCP 和 UDP 转发会话。`rss_kb` 和 `fd_count` 为扩展进程的常驻内存和打开的文件描述符数，读取失败时为 -1。
+- `process_gone` 表示上一次心跳对应的进程已不存在。需结合系统日志区分系统回收、崩溃等原因。
+
 ## 轻量模式规则接口
 
 轻量模式在同一个共享库内使用 AdGuard Home 的 DNS 过滤模块。每次加载生成一个独立的规则快照。C++ 持有快照，最后一个使用者退出后释放 Go 句柄。轻量模式不调用完整服务的启动接口。

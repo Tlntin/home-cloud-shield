@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-app_root="$(cd "$1" && pwd)"
+if [[ "$1" == --test-linux ]]; then
+  test_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../tests" && pwd)"
+else
+  app_root="$(cd "$1" && pwd)"
+fi
 license_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../licenses" && pwd)"
-llvm="${OHOS_NDK:?Set OHOS_NDK to the OpenHarmony native SDK}/llvm/bin"
-cc="$llvm/aarch64-unknown-linux-ohos-clang"
-flags="--target=aarch64-linux-ohos --sysroot=$OHOS_NDK/sysroot -fPIC -O2"
+patch_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../ohos/embed" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 
@@ -13,6 +15,7 @@ git -c advice.detachedHead=false -c http.version=HTTP/1.1 clone --quiet --branch
   --recurse-submodules --shallow-submodules https://github.com/heiher/hev-socks5-tunnel.git "$work/src"
 cd "$work/src"
 test "$(git rev-parse HEAD)" = b9b9b7b9b0febe32bb5d8cdb9ffa414d94242b75
+patch -s -F0 -p1 < "$patch_dir/tun-health.patch"
 
 # Signal readiness after initialization has created the shutdown pipe. This lets
 # the VPN stop or reconfigure immediately without racing the worker startup.
@@ -37,6 +40,22 @@ sed -i '/^    tcp_close (tcp);/i\    while (tcp_active_pcbs)\n        tcp_abando
 grep -q 'static int initialized;' src/hev-main.c
 grep -q 'tcp_abandon (tcp_active_pcbs' src/hev-socks5-tunnel.c
 
+if [[ "$1" == --test-linux ]]; then
+  make -j4 static
+  mapfile -t archives < <(find . -type f -name '*.a')
+  link=(-Wl,--start-group "${archives[@]}" -Wl,--end-group -lm -pthread)
+  cc -O2 "$test_dir/tunnel_idle.c" -Wl,--wrap=epoll_wait,--wrap=read "${link[@]}" -o "$work/idle"
+  cc -O2 "$test_dir/tunnel_restart.c" "${link[@]}" -o "$work/restart"
+  for scenario in idle poll churn eof transient flood; do
+    "$work/idle" "$scenario"
+  done
+  timeout 45 "$work/restart"
+  exit 0
+fi
+
+llvm="${OHOS_NDK:?Set OHOS_NDK to the OpenHarmony native SDK}/llvm/bin"
+cc="$llvm/aarch64-unknown-linux-ohos-clang"
+flags="--target=aarch64-linux-ohos --sysroot=$OHOS_NDK/sysroot -fPIC -O2"
 make -j4 static CC="$cc" AR="$llvm/llvm-ar" RANLIB="$llvm/llvm-ranlib" CFLAGS="$flags"
 mapfile -t libs < <(find . -type f -name '*.a' ! -name libhev-socks5-tunnel.a)
 "$cc" $flags -shared -Wl,--no-undefined,-soname,libhevsocks5tun.so -o "$work/libhevsocks5tun.so" \

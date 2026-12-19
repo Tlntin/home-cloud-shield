@@ -6,6 +6,7 @@
 bool FullTunnelAvailable();
 bool FullTunnelRunning();
 int64_t FullTunnelCpuMillis();
+std::string FullTunnelHealth();
 std::string ValidateFullTunnelRules(const std::string &rules);
 std::string ValidateHTTPSPaths(const std::string &rules, const std::string &logPath, const std::string &systemRoots);
 std::string HTTPSPathsCertificate(const std::string &directory);

@@ -11,6 +11,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <deque>
+#include <cstdio>
+#include <dirent.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -3082,6 +3085,47 @@ napi_value JsAppTunnelCpuMillis(napi_env env, napi_callback_info)
     return value;
 }
 
+napi_value JsRuntimeHealth(napi_env env, napi_callback_info)
+{
+    int fds = -1;
+    if (DIR *dir = opendir("/proc/self/fd")) {
+        // Exclude the descriptor used to enumerate this directory.
+        while (const auto *entry = readdir(dir)) {
+            if (entry->d_name[0] != '.') {
+                ++fds;
+            }
+        }
+        closedir(dir);
+    }
+    int64_t rss = -1;
+    if (FILE *file = fopen("/proc/self/statm", "r")) {
+        long pages;
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        if (pageSize > 0 && fscanf(file, "%*d %ld", &pages) == 1) {
+            rss = static_cast<int64_t>(pages) * pageSize / 1024;
+        }
+        fclose(file);
+    }
+    return MakeUtf8(env, "pid=" + std::to_string(getpid()) + " rss_kb=" + std::to_string(rss) +
+        " fd_count=" + std::to_string(fds) + FullTunnelHealth());
+}
+
+napi_value JsProcessState(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value arg, value;
+    double pid;
+    int state = -1;
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) == napi_ok && argc == 1 &&
+        napi_get_value_double(env, arg, &pid) == napi_ok && pid > 1 && pid <= INT32_MAX &&
+        pid == static_cast<int32_t>(pid)) {
+        // Signal zero probes existence only. Permission errors are inconclusive.
+        state = kill(static_cast<pid_t>(pid), 0) == 0 ? 1 : (errno == ESRCH ? 0 : -1);
+    }
+    napi_create_int32(env, state, &value);
+    return value;
+}
+
 napi_value JsAppTunnelRunning(napi_env env, napi_callback_info)
 {
     napi_value value;
@@ -3229,6 +3273,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"appTunnelAvailable", nullptr, JsAppTunnelAvailable, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelRunning", nullptr, JsAppTunnelRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appTunnelCpuMillis", nullptr, JsAppTunnelCpuMillis, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"runtimeHealth", nullptr, JsRuntimeHealth, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"processState", nullptr, JsProcessState, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachAppTunnel", nullptr, JsDetachAppTunnel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopDnsFilter", nullptr, JsStopDnsFilter, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reloadDnsRules", nullptr, JsReloadDnsRules, nullptr, nullptr, nullptr, napi_default, nullptr},

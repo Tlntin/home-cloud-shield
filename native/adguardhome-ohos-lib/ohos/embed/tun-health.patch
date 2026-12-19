@@ -1,0 +1,284 @@
+--- a/src/hev-socks5-tunnel.c
++++ b/src/hev-socks5-tunnel.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <errno.h>
++#include <time.h>
+ #include <signal.h>
+ #include <string.h>
+ 
+@@ -47,6 +48,56 @@
+ static size_t stat_tx_bytes;
+ static size_t stat_rx_bytes;
+ 
++/* One scheduler thread. Only the diagnostic snapshot crosses threads. */
++static unsigned int sessions, backoffs, failures, last_error;
++static unsigned int polls, poll_state, poll_failures, poll_errno;
++static size_t prev_packets;
++static long long prev_ms;
++
++#define LOAD(x) __atomic_load_n (&(x), __ATOMIC_RELAXED)
++#define STORE(x, n) __atomic_store_n (&(x), (n), __ATOMIC_RELAXED)
++
++void
++shield_tun_health (unsigned int *active, size_t *tx, size_t *rx,
++                   unsigned int *waits, unsigned int *errors, unsigned int *err,
++                   unsigned int *state, unsigned int *reactor_error)
++{
++    *active = LOAD (sessions);
++    *tx = LOAD (stat_tx_packets);
++    *rx = LOAD (stat_rx_packets);
++    *waits = LOAD (backoffs);
++    *errors = LOAD (failures);
++    *err = LOAD (last_error);
++    *state = LOAD (poll_state);
++    *reactor_error = LOAD (poll_errno);
++}
++
++/* Limit repeated immediate reactor wakeups without packet progress. Never
++ * sleep on an ordinary blocking poll, or on sustained packet transfers. */
++void
++shield_tun_poll_guard (int timeout)
++{
++    struct timespec ts;
++    size_t packets;
++    long long ms;
++    /* The low bit distinguishes a blocked poll from a stuck task. */
++    ++polls;
++    STORE (poll_state, (polls << 1) | (timeout != 0));
++    if (polls % 256)
++        return;
++    packets = LOAD (stat_tx_packets) + LOAD (stat_rx_packets);
++    if (clock_gettime (CLOCK_MONOTONIC, &ts))
++        return;
++    ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
++    if (prev_ms && ms - prev_ms < 10 && packets == prev_packets) {
++        struct timespec pause = { 0, 5000000 };
++        STORE (backoffs, LOAD (backoffs) + 1);
++        nanosleep (&pause, NULL);
++    }
++    prev_ms = ms;
++    prev_packets = packets;
++}
++
+ static struct netif netif;
+ static struct tcp_pcb *tcp;
+ static struct udp_pcb *udp;
+@@ -57,6 +108,29 @@
+ static HevTask *task_lwip_timer;
+ static HevList session_set;
+ 
++/* An erroring reactor cannot deliver the stop pipe event. Wake the
++ * shutdown task from its own scheduler, even if the poll never recovers. */
++void
++shield_tun_poll_returned (int count)
++{
++    int err = errno;
++    STORE (poll_state, polls << 1);
++    if (!run)
++        return;
++    if (count >= 0) {
++        poll_failures = 0;
++    } else if (err != EINTR && LOAD (event_fds[1]) >= 0) {
++        struct timespec pause = { 0, 25000000 };
++        STORE (poll_errno, err);
++        if (++poll_failures >= 5)
++            hev_socks5_tunnel_stop ();
++        else
++            nanosleep (&pause, NULL);
++    }
++    if (LOAD (event_fds[1]) < 0)
++        hev_task_wakeup (task_event);
++}
++
+ static int
+ task_io_yielder (HevTaskYieldType type, void *data)
+ {
+@@ -92,7 +166,7 @@
+         return ERR_IF;
+     }
+ 
+-    stat_rx_packets++;
++    STORE (stat_rx_packets, LOAD (stat_rx_packets) + 1);
+     stat_rx_bytes += s;
+ 
+     return ERR_OK;
+@@ -129,6 +203,7 @@
+     hev_socks5_session_run (s);
+ 
+     hev_list_del (&session_set, hev_socks5_session_get_node (s));
++    STORE (sessions, LOAD (sessions) - 1);
+     hev_object_unref (HEV_OBJECT (s));
+ }
+ 
+@@ -157,6 +232,7 @@
+     hev_socks5_session_set_task (HEV_SOCKS5_SESSION (tcp), task);
+     node = hev_socks5_session_get_node (HEV_SOCKS5_SESSION (tcp));
+     hev_list_add_tail (&session_set, node);
++    STORE (sessions, LOAD (sessions) + 1);
+     hev_task_run (task, hev_socks5_session_task_entry, tcp);
+     hev_task_wakeup (task_lwip_timer);
+ 
+@@ -188,6 +264,7 @@
+     hev_socks5_session_set_task (HEV_SOCKS5_SESSION (udp), task);
+     node = hev_socks5_session_get_node (HEV_SOCKS5_SESSION (udp));
+     hev_list_add_tail (&session_set, node);
++    STORE (sessions, LOAD (sessions) + 1);
+     hev_task_run (task, hev_socks5_session_task_entry, udp);
+     hev_task_wakeup (task_lwip_timer);
+ }
+@@ -224,6 +301,7 @@
+ {
+     const unsigned int mtu = hev_config_get_tunnel_mtu ();
+ 
++    unsigned int consecutive = 0;
+     LOG_D ("socks5 tunnel lwip task run");
+ 
+     hev_task_add_fd (task_lwip_io, tun_fd, POLLIN);
+@@ -245,19 +323,31 @@
+                              NULL);
+ 
+         if (s <= 0) {
+-            if (s > -2)
+-                LOG_W ("socks5 tunnel read");
++            int err = s < 0 ? errno : 0;
+             pbuf_free (buf);
++            if (!run || s == -2)
++                break;
++            STORE (failures, LOAD (failures) + 1);
++            STORE (last_error, err);
++            if (++consecutive >= 5) {
++                /* EOF or persistent failure: unwind through the stop pipe. */
++                hev_socks5_tunnel_stop ();
++                break;
++            }
++            hev_task_sleep (25);
+             continue;
+         }
+-
+-        stat_tx_packets++;
++        consecutive = 0;
++
++        STORE (stat_tx_packets, LOAD (stat_tx_packets) + 1);
+         stat_tx_bytes += s;
+ 
+         hev_task_mutex_lock (&mutex);
+         if (netif.input (buf, &netif) != ERR_OK)
+             pbuf_free (buf);
+         hev_task_mutex_unlock (&mutex);
++        if (!(LOAD (stat_tx_packets) % 64))
++            hev_task_yield (HEV_TASK_YIELD);
+     }
+ 
+     hev_task_del_fd (task_lwip_io, tun_fd);
+@@ -270,7 +360,7 @@
+ 
+     LOG_D ("socks5 tunnel timer task run");
+ 
+-    for (i = 1;; i++) {
++    for (i = 1; run; i++) {
+         if (hev_list_first (&session_set))
+             hev_task_sleep (TCP_TMR_INTERVAL);
+         else
+@@ -446,10 +536,7 @@
+         close (event_fds[0]);
+         event_fds[0] = -1;
+     }
+-    if (event_fds[1] >= 0) {
+-        close (event_fds[1]);
+-        event_fds[1] = -1;
+-    }
++    hev_socks5_tunnel_stop ();
+ }
+ 
+ static int
+@@ -460,7 +547,9 @@
+         LOG_E ("socks5 tunnel task lwip");
+         return -1;
+     }
+-    hev_task_set_priority (task_lwip_io, HEV_TASK_PRIORITY_REALTIME);
++    /* Priority zero never advances the scheduler key on yield. A busy
++     * TUN would indefinitely starve the stop task and relay sessions. */
++    hev_task_set_priority (task_lwip_io, 1);
+ 
+     return 0;
+ }
+@@ -545,8 +634,6 @@
+     gateway_fini ();
+     tunnel_fini ();
+ 
+-    stat_tx_packets = 0;
+-    stat_rx_packets = 0;
+     stat_tx_bytes = 0;
+     stat_rx_bytes = 0;
+ }
+@@ -565,6 +652,16 @@
+     task_lwip_timer = hev_task_ref (task_lwip_timer);
+     hev_task_run (task_lwip_timer, lwip_timer_task_entry, NULL);
+ 
++    polls = prev_packets = prev_ms = 0;
++    poll_failures = 0;
++    STORE (poll_errno, 0);
++    STORE (poll_state, 0);
++    STORE (sessions, 0);
++    STORE (backoffs, 0);
++    STORE (failures, 0);
++    STORE (last_error, 0);
++    STORE (stat_tx_packets, 0);
++    STORE (stat_rx_packets, 0);
+     run = 1;
+     hev_task_system_run ();
+ 
+@@ -574,16 +671,11 @@
+ void
+ hev_socks5_tunnel_stop (void)
+ {
+-    int val;
+-
+-    LOG_D ("socks5 tunnel stop");
+-
+-    if (event_fds[1] == -1)
+-        return;
+-
+-    val = write (event_fds[1], &val, sizeof (val));
+-    if (val < 0)
+-        LOG_E ("socks5 tunnel write event");
++    /* Closing the sole writer signals EOF to event_task_entry. Claim it
++     * exactly once across worker failure, UI stop and final cleanup. */
++    int fd = __atomic_exchange_n (&event_fds[1], -1, __ATOMIC_RELAXED);
++    if (fd >= 0)
++        close (fd);
+ }
+ 
+ void
+@@ -593,13 +685,13 @@
+     LOG_D ("socks5 tunnel stats");
+ 
+     if (tx_packets)
+-        *tx_packets = stat_tx_packets;
++        *tx_packets = LOAD (stat_tx_packets);
+ 
+     if (tx_bytes)
+         *tx_bytes = stat_tx_bytes;
+ 
+     if (rx_packets)
+-        *rx_packets = stat_rx_packets;
++        *rx_packets = LOAD (stat_rx_packets);
+ 
+     if (rx_bytes)
+         *rx_bytes = stat_rx_bytes;
+--- a/third-part/hev-task-system/src/kern/core/hev-task-system-schedule.c
++++ b/third-part/hev-task-system/src/kern/core/hev-task-system-schedule.c
+@@ -165,7 +165,11 @@
+     if (timeout < 0)
+         timeout = hev_task_timer_get_timeout (ctx->timer);
+ 
++    extern void shield_tun_poll_guard (int timeout);
++    extern void shield_tun_poll_returned (int count);
++    shield_tun_poll_guard (timeout);
+     count = hev_task_io_reactor_wait (ctx->reactor, events, 1024, timeout);
++    shield_tun_poll_returned (count);
+     for (i = 0; i < count; i++) {
+         HevTaskSchedEntity *sched_entity;
+ 

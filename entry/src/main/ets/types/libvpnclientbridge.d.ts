@@ -64,6 +64,8 @@ declare module 'libvpnclientbridge.so' {
   export function appTunnelAvailable(): boolean;
   export function appTunnelRunning(): boolean;
   export function appTunnelCpuMillis(): number;
+  export function runtimeHealth(): string;
+  export function processState(pid: number): number;
   export function detachAppTunnel(): boolean;
   export function stopDnsFilter(): string | undefined;
   export function reloadDnsRules(rulesPath: string): string | undefined;

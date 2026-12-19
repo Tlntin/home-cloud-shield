@@ -3,7 +3,8 @@
 export class VpnLaunchState {
   requestedAt: number = 0;
   pendingStart: Promise<void> | undefined;
-  probeStop: Promise<void> | undefined;
+  pendingStop: Promise<void> | undefined;
+  manualStopPending: boolean = false;
   private sequence: number = 0;
 
   claim(): number {
@@ -25,13 +26,15 @@ export class VpnLaunchState {
     void request.then(clear, clear);
   }
 
-  async trackProbeStop(request: Promise<void>): Promise<void> {
-    this.probeStop = request;
+  async trackStop(request: Promise<void>, manual: boolean = false): Promise<void> {
+    this.pendingStop = request;
+    this.manualStopPending = manual;
     try {
       await request;
     } finally {
-      if (this.probeStop === request) {
-        this.probeStop = undefined;
+      if (this.pendingStop === request) {
+        this.pendingStop = undefined;
+        this.manualStopPending = false;
       }
     }
   }

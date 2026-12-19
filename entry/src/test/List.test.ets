@@ -4,6 +4,7 @@ import networkActivityTest from './NetworkActivity.test';
 import dnsRewritesTest from './DnsRewrites.test';
 import dnsServersTest from './DnsServers.test';
 import vpnLaunchStateTest from './VpnLaunchState.test';
+import vpnHealthTest from './VpnHealth.test';
 
 export default function testsuite() {
   localUnitTest();
@@ -12,4 +13,5 @@ export default function testsuite() {
   dnsRewritesTest();
   dnsServersTest();
   vpnLaunchStateTest();
+  vpnHealthTest();
 }

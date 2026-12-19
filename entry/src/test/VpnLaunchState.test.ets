@@ -37,11 +37,32 @@ export default function vpnLaunchStateTest() {
     it('keeps an issued probe stop visible to the next page until it settles', 0, async () => {
       const state = new VpnLaunchState();
       const stop = Promise.resolve();
-      const cleanup = state.trackProbeStop(stop);
+      const cleanup = state.trackStop(stop);
       state.claim();
-      expect(state.probeStop === stop).assertTrue();
+      expect(state.pendingStop === stop).assertTrue();
       await cleanup;
-      expect(state.probeStop === undefined).assertTrue();
+      expect(state.pendingStop === undefined).assertTrue();
+    });
+
+    it('keeps manual stop visible across page recreation until teardown settles', 0, async () => {
+      const state = new VpnLaunchState();
+      const previous = state.claim();
+      state.claim();
+      const task = state.trackStop(Promise.resolve(), true);
+      expect(state.manualStopPending && !state.owns(previous)).assertTrue();
+      await task;
+      expect(!state.manualStopPending && state.pendingStop === undefined).assertTrue();
+    });
+
+    it('an older stop cannot clear a newer manual stop', 0, async () => {
+      const state = new VpnLaunchState();
+      const first = state.trackStop(Promise.resolve());
+      const pending = first.then(() => {});
+      const latest = state.trackStop(pending, true);
+      await first;
+      expect(state.manualStopPending && state.pendingStop === pending).assertTrue();
+      await latest;
+      expect(!state.manualStopPending && state.pendingStop === undefined).assertTrue();
     });
 
     it('releases both pending requests on system errors', 0, async () => {
@@ -50,11 +71,12 @@ export default function vpnLaunchStateTest() {
       state.trackStart(failed);
       let rejected = false;
       try {
-        await state.trackProbeStop(failed);
+        await state.trackStop(failed, true);
       } catch (_) {
         rejected = true;
       }
-      expect(rejected && state.pendingStart === undefined && state.probeStop === undefined).assertTrue();
+      expect(rejected && state.pendingStart === undefined && state.pendingStop === undefined).assertTrue();
+      expect(state.manualStopPending).assertFalse();
     });
   });
 }

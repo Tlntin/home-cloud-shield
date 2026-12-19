@@ -1,7 +1,7 @@
 import { DEFAULT_RESOLVER, effectiveResolvers, plainResolver } from '../data/DnsServers';
 import { Want, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { process } from '@kit.ArkTS';
+import { process, util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -9,6 +9,8 @@ import { notificationManager } from '@kit.NotificationKit';
 import { APP_TUNNEL_LOG_FILE, appSplitDnsAllowlistRules, AppSplitFile, httpsSystemRootsPath,
   parseAppSplitDnsAllowlist } from '../data/AppSplit';
 import { aghSubscriptionId, seedAghSubscriptionCache } from '../data/SubscriptionCache';
+import { debugVersion } from '../data/DebugVersion';
+import { ownsVpnStatus } from '../data/VpnHealth';
 import { clearLogFile, DEFAULT_LOG_MAX_SIZE_MB, DEFAULT_LOG_RETENTION_DAYS, LOG_MAINTENANCE_INTERVAL_MS,
   maintainLogFiles } from '../data/LogRetention';
 import vpnclientbridge from 'libvpnclientbridge.so';
@@ -181,6 +183,10 @@ interface NativeStats {
 }
 
 interface StatusSnapshot {
+  sessionId: string;
+  extensionPid: number;
+  exitReason: string;
+  teardownComplete: boolean;
   httpsRulesSignature: string;
   phase: string;
   running: boolean;
@@ -263,6 +269,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private blockAaaa: boolean = false;
   private tunnelIpv4Only: boolean = false;
   private closing: boolean = false;
+  private readonly sessionId: string = util.generateRandomUUID(true);
   private blockIpv6Connections: boolean = false;
   private aghConfigFilePath: string = '';
   private aghWorkDirPath: string = '';
@@ -320,6 +327,8 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private notificationActive: boolean = false;
   private notificationWantAgent?: WantAgent;
   private lastPhase: string = 'idle';
+  private exitReason: string = '';
+  private teardownComplete: boolean = false;
   private lastRunning: boolean = false;
   private lastNote: string = 'DNS filter has not been started yet.';
   private lastRulesSignature: string = '';
@@ -351,6 +360,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     }
     hilog.info(DOMAIN, TAG, '==/vpn_ext/onCreate/ ability=%{public}s', want.abilityName ?? '');
     this.ensureRuntimeFiles(want);
+    this.appendDebugLog(`==/vpn_ext/started/ session=${this.sessionId} ${vpnclientbridge.runtimeHealth()}`);
     // Smoke test (increment 1): prove the prebuilt AdGuardHome full-mode .so
     // links and loads inside the native module. Does not affect the lightweight
     // DNS path.
@@ -362,13 +372,13 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       hilog.error(DOMAIN, TAG, '==/vpn_ext/agh_version_error/ %{public}s', this.errorMessage(err));
     }
     this.writeStatus('starting', false, 'Preparing DNS filter runtime.');
-    this.vpnConnection = vpnExtension.createVpnConnection(this.context);
     this.setupVpn().catch((err: BusinessError) => {
       if (this.closing) {
         return;
       }
       const message = this.errorMessage(err);
       this.appendDebugLog(`==/vpn_ext/setup_error/ phase=${this.lastPhase} ${message}`);
+      this.exitReason = 'setup_error';
       this.writeStatus('error', false, message);
       hilog.error(DOMAIN, TAG, '==/vpn_ext/setup_error/ %{public}s', message);
       this.destroyVpn().catch(() => {
@@ -380,7 +390,13 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     if (this.permissionProbe) {
       return;
     }
-    this.appendDebugLog(`==/vpn_ext/on_destroy/ phase=${this.lastPhase} reconfiguring=${this.reconfiguring}`);
+    // The platform does not tell us who requested destruction. Publish the
+    // transition before asynchronous cleanup, even if the process dies mid-stop.
+    this.appendDebugLog(`==/vpn_ext/on_destroy/ phase=${this.lastPhase} reconfiguring=${this.reconfiguring} reason=${this.exitReason || 'lifecycle_stop'}`);
+    if (!this.closing) {
+      this.exitReason = 'lifecycle_stop';
+      this.writeStatus('stopping', false, 'VPN is stopping.');
+    }
     hilog.info(DOMAIN, TAG, '%{public}s', '==/vpn_ext/onDestroy/');
     this.destroyVpn().catch((err: BusinessError) => {
       hilog.error(DOMAIN, TAG, '==/vpn_ext/destroy_error/ %{public}s', this.errorMessage(err));
@@ -463,6 +479,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.rulesFilePath,
       this.queryLogFilePath
     );
+    this.appendDebugLog(`==/vpn_ext/app_version/ ${debugVersion()}`);
     this.appendDebugLog(`==/vpn_ext/runtime_files/ status=${this.statusFilePath} rules=${this.rulesFilePath} query=${this.queryLogFilePath}`);
   }
 
@@ -683,7 +700,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     this.appSplitDirty = true;
     this.onNetworkChanged('appSplit').catch((err: BusinessError) => {
       this.appendDebugLog(`==/vpn_ext/app_split_reapply_error/ ${this.errorMessage(err)}`);
-      this.writeStatus('error', false, this.errorMessage(err));
+      if (!this.closing) {
+        this.writeStatus('error', false, this.errorMessage(err));
+      }
     });
   }
 
@@ -797,6 +816,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   }
 
   private async setupVpn(): Promise<void> {
+    this.vpnConnection = vpnExtension.createVpnConnection(this.context);
     if (this.vpnConnection === undefined) {
       throw new Error('VpnConnection is not available');
     }
@@ -823,7 +843,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     // waiting for the first pump tick.
     this.updateStatsNotification(true);
     hilog.info(DOMAIN, TAG, '==/vpn_ext/running/ tun_fd=%{public}d', this.tunFd);
-    this.appendDebugLog(`==/vpn_ext/running/ tun_fd=${this.tunFd}`);
+    this.appendDebugLog(`==/vpn_ext/running/ tun_fd=${this.tunFd} ${vpnclientbridge.runtimeHealth()}`);
   }
 
   // Create the tun and start the native DNS filter using routes computed from
@@ -1035,6 +1055,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       if (this.closing) {
         return;
       }
+      this.exitReason = 'reconfigure_error';
       this.writeStatus('error', false, this.errorMessage(err));
       await this.destroyVpn();
       throw new Error(this.errorMessage(err));
@@ -1047,7 +1068,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       true,
       this.runningVpnNote()
     );
-    this.appendDebugLog(`==/vpn_ext/reapply_done/ tun_fd=${this.tunFd}`);
+    this.appendDebugLog(`==/vpn_ext/reapply_done/ tun_fd=${this.tunFd} ${vpnclientbridge.runtimeHealth()}`);
   }
 
   // Subscribe to default-network changes so we can refresh the capture routes
@@ -1118,7 +1139,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.netChangeDebounceTimer = -1;
       this.onNetworkChanged(reason).catch((err: BusinessError) => {
         this.appendDebugLog(`==/vpn_ext/net_reconfigure_error/ ${this.errorMessage(err)}`);
-        this.writeStatus('error', false, this.errorMessage(err));
+        if (!this.closing) {
+          this.writeStatus('error', false, this.errorMessage(err));
+        }
       });
     }, NET_CHANGE_DEBOUNCE_MS);
   }
@@ -1223,7 +1246,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     const delta = this.sampleCpuMs >= 0 && cpu >= this.sampleCpuMs ? cpu - this.sampleCpuMs : -1;
     const tunCpu: number = vpnclientbridge.appTunnelCpuMillis();
     const tunDelta = this.sampleTunCpuMs >= 0 && tunCpu >= this.sampleTunCpuMs ? tunCpu - this.sampleTunCpuMs : -1;
-    this.appendDebugLog(`==/vpn_ext/power_sample/ elapsed_ms=${elapsed} cpu_ms=${delta} ticks=${this.sampleTicks} ui_ticks=${this.sampleVisibleTicks} interval_ms=${this.pumpIntervalMs} tun_thread_cpu_ms=${tunDelta}`);
+    this.appendDebugLog(`==/vpn_ext/power_sample/ elapsed_ms=${elapsed} cpu_ms=${delta} ticks=${this.sampleTicks} ui_ticks=${this.sampleVisibleTicks} interval_ms=${this.pumpIntervalMs} tun_thread_cpu_ms=${tunDelta} ${vpnclientbridge.runtimeHealth()}`);
     this.sampleTunCpuMs = tunCpu;
     this.sampleStartMs = now;
     this.sampleCpuMs = cpu;
@@ -1242,6 +1265,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         return;
       }
       if (this.appTunnelRules !== undefined && !vpnclientbridge.appTunnelRunning()) {
+        this.exitReason = 'app_tunnel_exited';
         this.appendDebugLog('==/vpn_ext/app_tunnel_exited/');
         this.writeStatus('error', false, 'The app tunnel stopped unexpectedly.');
         void this.destroyVpn();
@@ -1918,6 +1942,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.closing = true;
+    this.appendDebugLog(`==/vpn_ext/teardown/ session=${this.sessionId} reason=${this.exitReason} phase=${this.lastPhase} ${vpnclientbridge.runtimeHealth()}`);
     this.samplePower(true);
     try {
       this.uiWatcher?.stop();
@@ -1950,6 +1975,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     }
 
     const preserveFailure: boolean = this.lastPhase === 'error';
+    this.teardownComplete = true;
     this.tunFd = -1;
     if (preserveFailure) {
       this.writeStatus('error', false, this.lastNote);
@@ -1995,6 +2021,10 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     this.lastNote = note;
     this.lastStatusWriteMs = Date.now();
     const snapshot: StatusSnapshot = {
+      sessionId: this.sessionId,
+      extensionPid: process.pid,
+      exitReason: this.exitReason,
+      teardownComplete: this.teardownComplete,
       httpsRulesSignature: running && this.httpsPaths.length > 0 ? this.lastHTTPSRulesSignature : '',
       phase: phase,
       running: running,
@@ -2013,9 +2043,15 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.appendDebugLog(`==/vpn_ext/subscriptions_loaded/ mode=${this.filterMode} count=${loaded}`);
     }
     // A reader must never see a truncated heartbeat during a concurrent write.
-    const pending = this.statusFilePath + '.pending';
+    const finishing = this.closing || phase === 'stopping';
+    const pending = this.statusFilePath + (finishing ? '.ending.' + this.sessionId : '.pending');
     if (this.writeTextFile(pending, JSON.stringify(snapshot))) {
       try {
+        if (finishing && !ownsVpnStatus(this.readTextFile(this.statusFilePath), this.sessionId)) {
+          this.appendDebugLog(`==/vpn_ext/skip_late_status/ session=${this.sessionId} phase=${phase}`);
+          fileIo.unlinkSync(pending);
+          return;
+        }
         fileIo.renameSync(pending, this.statusFilePath);
       } catch (err) {
         this.appendDebugLog(`==/vpn_ext/status_rename_error/ ${this.errorMessage(err)}`);
