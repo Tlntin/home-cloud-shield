@@ -1284,6 +1284,8 @@ struct Index {
   @State configOnlineTab: boolean = false;
   @State showAllMySubscriptions: boolean = false;
   @State showDisclaimerSheet: boolean = false;
+  @State private firstRunPrivacyVisible: boolean = false;
+  @State private privacyText: string = '';
   @State showFirstRunDisclaimer: boolean = false;
   private disclaimerAccepted: boolean = false;
   @State appVersionName: string = 'loading';
@@ -8490,9 +8492,31 @@ struct Index {
 
   private disclaimerText(): string {
     return this.tri(
-      'This app is an on-device DNS filtering tool.\n\n• Online rule subscriptions are provided by third parties and may over- or under-block.\n\n• Whether to enable filtering, which rules to use and which lists to subscribe to are entirely your own decisions and responsibility. Use it only on devices/networks you are authorized to manage, and never for any unlawful purpose.\n\n• The authors provide no warranty and are not liable for any service disruption, data loss or other damage arising from use of this app.\n\n• This app is open source under GPL-3.0.',
-      '本应用是运行在本机的 DNS 过滤工具。\n\n• 在线订阅的规则由第三方提供，可能存在误拦截或漏拦截。\n\n• 是否启用过滤、使用哪些规则、订阅哪些列表，均由你自行决定并承担相应后果。请仅在你有权管理的设备 / 网络上使用，请勿用于任何非法用途。\n\n• 作者不提供任何担保，且不对因使用本应用造成的服务不可用、数据丢失或其他损失承担责任。\n\n• 本应用基于 GPL-3.0 开源。',
-      '本應用是執行在本機的 DNS 過濾工具。\n\n• 線上訂閱的規則由第三方提供，可能存在誤攔截或漏攔截。\n\n• 是否啟用過濾、使用哪些規則、訂閱哪些清單，均由你自行決定並承擔相應後果。請僅在你有權管理的裝置 / 網路上使用，請勿用於任何非法用途。\n\n• 作者不提供任何擔保，且不對因使用本應用造成的服務不可用、資料遺失或其他損失承擔責任。\n\n• 本應用基於 GPL-3.0 開源。');
+      'Qiyun Shield is a network diagnostics and DNS filtering tool. A fresh installation has no preconfigured ad-blocking rules or active filter subscriptions.\n\n• Use it only on devices and networks you have permission to manage. Inspect only authorized traffic. Respect privacy and do not unlawfully interfere with third-party services.\n\n• You choose which rules to enable and what logs to share. Rules may block legitimate requests or miss unwanted ones. Review third-party and AI-generated rules before use.\n\n• Logs may reveal browsing activity. This app does not send logs to AI services. Remove sensitive data before sharing excerpts with an AI service or reporting an issue.\n\n• You are responsible for your own actions under applicable law. The developer cannot guarantee that rules will work as intended. This notice does not waive any legal responsibility the developer bears.\n\n• This app is open source under GPL-3.0.',
+      '栖云盾是一款网络调试与 DNS 过滤工具。首次安装不预置广告拦截规则，也不默认订阅任何规则列表。\n\n• 请仅在有权管理的设备和网络上使用，只查看获授权的流量。不得侵犯他人隐私或违法干扰第三方服务。\n\n• 你可以自行选择启用哪些规则、分享哪些日志。规则可能误拦或漏拦，使用第三方订阅或 AI 生成的规则前请先检查。\n\n• 日志可能包含浏览记录。本应用不会将日志发送给 AI 服务。向第三方 AI 提供日志或反馈问题时，请先删除敏感信息，仅分享必要片段。\n\n• 你依法对自己的使用行为负责。开发者不保证规则准确或始终有效，依法应承担的责任不因本声明免除。\n\n• 本应用基于 GPL-3.0 开源。',
+      '棲雲盾是一款網絡診斷與 DNS 過濾工具。首次安裝時不會預設廣告攔截規則，也不會自動訂閱任何規則清單。\n\n• 請僅在有權管理的裝置和網絡上使用，只查看獲授權的流量。不得侵犯他人私隱或違法干擾第三方服務。\n\n• 你可自行選擇啟用哪些規則、分享哪些日誌。規則可能誤攔或漏攔，使用第三方訂閱或 AI 產生的規則前請先檢查。\n\n• 日誌可能包含瀏覽記錄。本應用不會將日誌傳送給 AI 服務。向第三方 AI 提供日誌或回報問題時，請先移除敏感資訊，僅分享必要片段。\n\n• 你依法對自己的使用行為負責。開發者不保證規則準確或始終有效，依法應承擔的責任不因本聲明免除。\n\n• 本應用基於 GPL-3.0 開源。');
+  }
+
+  private privacyTitle(): string {
+    return this.tri('Privacy policy', '隐私政策', '私隱政策');
+  }
+
+  private openPrivacyPolicy(): void {
+    try {
+      const data = this.getHostContext().resourceManager.getRawFileContentSync(`privacy-${this.language}.md`);
+      // The sheet supplies the title. Keep the bundled policy readable as Markdown on GitHub.
+      this.privacyText = util.TextDecoder.create('utf-8').decodeToString(data)
+        .replace(/^# [^\n]*\n+/, '').replace(/^##+ /gm, '').trim();
+    } catch (_) {
+      this.ensurePromptAction()?.showToast({ message: this.tri('Could not load the privacy policy.',
+        '无法读取隐私政策', '無法讀取私隱政策') });
+      return;
+    }
+    if (this.showFirstRunDisclaimer) {
+      this.firstRunPrivacyVisible = true;
+    } else {
+      this.showDisclaimerSheet = true;
+    }
   }
 
   private acceptDisclaimer(): void {
@@ -8531,6 +8555,18 @@ struct Index {
         .layoutWeight(1)
         .align(Alignment.TopStart)
         .scrollBar(BarState.Off)
+
+        Button(this.privacyTitle())
+          .width('100%')
+          .height(40)
+          .fontSize(15)
+          .fontColor(this.accentBlueTone())
+          .backgroundColor(this.softPanelTone())
+          .onClick(() => { this.openPrivacyPolicy(); })
+          .bindSheet(this.firstRunPrivacyVisible, this.NoticeSheet(), {
+            height: '85%', backgroundColor: this.sheetSurfaceTone(), showClose: false,
+            onDisappear: () => { this.firstRunPrivacyVisible = false; }
+          })
 
         Row({ space: 10 }) {
           Button(this.tri('Decline & exit', '不接受并退出', '不接受並退出'))
@@ -8575,9 +8611,9 @@ struct Index {
   }
 
   @Builder
-  private DisclaimerSheet() {
+  private NoticeSheet() {
     Column({ space: 14 }) {
-      Text(this.tri('Disclaimer', '免责声明', '免責聲明'))
+      Text(this.privacyText ? this.privacyTitle() : this.tri('Disclaimer', '免责声明', '免責聲明'))
         .fontSize(19)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.primaryTextColor())
@@ -8585,7 +8621,7 @@ struct Index {
         .textAlign(TextAlign.Center)
 
       Scroll() {
-        Text(this.disclaimerText())
+        Text(this.privacyText || this.disclaimerText())
           .fontSize(14)
           .lineHeight(23)
           .fontColor(this.secondaryTextColor())
@@ -8606,6 +8642,7 @@ struct Index {
         .fontColor('#FFFFFF')
         .borderRadius(14)
         .onClick(() => {
+          this.firstRunPrivacyVisible = false;
           this.showDisclaimerSheet = false;
         })
     }
@@ -13206,7 +13243,10 @@ struct Index {
         this.openLicensePage();
       } else if (action === 'source') {
         void this.openWebLink(PROJECT_URL);
+      } else if (action === 'privacy') {
+        this.openPrivacyPolicy();
       } else if (action === 'disclaimer') {
+        this.privacyText = '';
         this.showDisclaimerSheet = true;
       }
     })
@@ -13222,8 +13262,10 @@ struct Index {
         this.MeAboutItem(this.tri('Version', '应用版本', '應用版本'), this.appVersionName)
         this.MeAboutItem(this.tri('Source code', '项目源码', '專案原始碼'), 'GitHub · Tlntin/home-cloud-shield', 'source')
         this.MeAboutItem(this.t('openSource'), 'GPL-3.0-only', 'license')
+        this.MeAboutItem(this.privacyTitle(),
+          this.tri('Logs and feedback', '日志与反馈信息的处理', '日誌與回報資料的處理'), 'privacy')
         this.MeAboutItem(this.tri('Disclaimer', '免责声明', '免責聲明'),
-          this.tri('DNS requests are processed on this device.', 'DNS 请求在本机处理', 'DNS 請求在本機處理'), 'disclaimer')
+          this.tri('Responsible use', '使用范围与责任', '使用範圍與責任'), 'disclaimer')
       }
       .width('100%')
     }
@@ -13232,8 +13274,8 @@ struct Index {
     .backgroundColor(this.cardSurfaceTone())
     .borderRadius(16)
     .border({ width: 1, color: this.cardBorderTone() })
-    .bindSheet(this.showDisclaimerSheet, this.DisclaimerSheet(), {
-      height: '60%', backgroundColor: this.sheetSurfaceTone(), showClose: false,
+    .bindSheet(this.showDisclaimerSheet, this.NoticeSheet(), {
+      height: this.privacyText ? '85%' : '60%', backgroundColor: this.sheetSurfaceTone(), showClose: false,
       onDisappear: () => { this.showDisclaimerSheet = false; }
     })
   }
