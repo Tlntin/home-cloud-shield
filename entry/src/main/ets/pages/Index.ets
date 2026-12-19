@@ -1,6 +1,7 @@
 import { advancedResolver, DEFAULT_RESOLVER, dnsCards, DnsServer, moveResolverUp, plainResolver,
   effectiveResolvers, resolverList, selectedResolvers, probeBootstrap, probeTargets, rankResolvers,
   ResolverLatency } from '../data/DnsServers';
+import { VpnLaunchState } from '../data/VpnLaunchState';
 import { probeResolver } from '../data/DnsProbe';
 import { ConfigRedirect, DnsRewriteRule, mergeDnsRewrites } from '../data/DnsRewrites';
 import { observePageWindow } from '../components/PageWindow';
@@ -113,6 +114,7 @@ const LAUNCH_STATUS_GRACE_MS = 5000;
 // duplicate start one tick after the first), and the home banner keeps showing
 // "starting" instead of flashing "stopped".
 const START_SETTLE_GRACE_MS = 15000;
+const vpnLaunch = new VpnLaunchState();
 const STATUS_FILE_NAME = 'status.json';
 const RULES_FILE_NAME = 'filters.txt';
 const QUERY_LOG_FILE_NAME = 'dns_queries.jsonl';
@@ -1324,11 +1326,10 @@ struct Index {
   private lastAutoRestartAt: number = 0;
   @State private autoRestarting: boolean = false;
   private autoRestartGaveUp: boolean = false;
-  // When the last start request was issued (manual, auto-start, or watchdog);
-  // drives the START_SETTLE_GRACE_MS hold-off.
-  private lastStartRequestAt: number = 0;
+  // VPN startup is shared across pages. The local DNS proxy has its own clock.
+  private lastProxyStartAt: number = 0;
   @State private vpnStartTimedOut: boolean = false;
-  private pendingVpnStart: Promise<void> | undefined;
+  private pageDisposed: boolean = false;
   private fullEngineRestartPending: boolean = false;
   // When this UI process started; used to reject "ghost running" status files
   // left behind by a killed session (see isStaleRunningSnapshot).
@@ -4218,7 +4219,7 @@ struct Index {
   }
 
   private canChangeFilterSettings(): boolean {
-    return !this.launchStatusPending && this.pendingVpnStart === undefined && !this.autoRestarting &&
+    return !this.launchStatusPending && vpnLaunch.pendingStart === undefined && !this.autoRestarting &&
       !this.busy && !this.stopping && !this.homeStarting() &&
       (this.proxyModeEnabled || (this.status.phase !== 'starting' && this.status.phase !== 'creating' &&
         this.status.phase !== 'stopping'));
@@ -5577,6 +5578,7 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.pageDisposed = false;
     this.releaseWindow?.();
     this.ensurePromptAction();
     this.ensureRuntimeFiles();
@@ -5620,6 +5622,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.pageDisposed = true;
+    this.autoStartPending = false;
     this.releaseWindow?.();
     this.releaseWindow = undefined;
     this.pageVisible = false;
@@ -6353,6 +6357,9 @@ struct Index {
   }
 
   private refreshAll(): void {
+    if (this.pageDisposed) {
+      return;
+    }
     if (this.probePanelVisible && (this.probeOnNetworkChange || this.probeInput.length > 0)) {
       this.checkProbeNetwork();
       if (this.probeQueued && this.probeBatch === 0) {
@@ -6441,7 +6448,8 @@ struct Index {
     // window matters: right after a start the extension transiently reports
     // phases like 'creating' (or 'stopped' during a restart), which previously
     // made the watchdog fire a duplicate start one tick after the first.
-    if (Date.now() - this.lastStartRequestAt < START_SETTLE_GRACE_MS) {
+    const requestedAt = this.proxyModeEnabled ? this.lastProxyStartAt : vpnLaunch.requestedAt;
+    if (Date.now() - requestedAt < START_SETTLE_GRACE_MS) {
       return;
     }
     if (!this.proxyModeEnabled && (this.status.phase === 'starting' || this.status.phase === 'creating'
@@ -6488,7 +6496,7 @@ struct Index {
       // Old versions could leave an undated "starting" snapshot written by the
       // UI. Only a recent request or a fresh extension snapshot keeps it alive.
       const transitionSince = Math.max(Number.isFinite(updatedAt) ? updatedAt : 0,
-        startPhase ? this.lastStartRequestAt : 0);
+        startPhase ? vpnLaunch.requestedAt : 0);
       const staleTransition = transition && (transitionSince === 0 || now - transitionSince >= START_SETTLE_GRACE_MS);
       const staleRunning = this.isStaleRunningSnapshot(snapshot);
       if (missing || staleRunning || staleTransition) {
@@ -6520,17 +6528,17 @@ struct Index {
         this.status = this.normalizeStatusSnapshot(snapshot);
       }
       if (!this.proxyModeEnabled && !this.busy && !this.launchStatusPending) {
-        const afterRequest = this.lastStartRequestAt === 0 || updatedAt >= this.lastStartRequestAt;
-        const requestExpired = this.lastStartRequestAt > 0 && now - this.lastStartRequestAt >= START_SETTLE_GRACE_MS;
+        const afterRequest = vpnLaunch.requestedAt === 0 || updatedAt >= vpnLaunch.requestedAt;
+        const requestExpired = vpnLaunch.requestedAt > 0 && now - vpnLaunch.requestedAt >= START_SETTLE_GRACE_MS;
         if (afterRequest && (this.status.running || this.status.phase === 'error')) {
-          this.lastStartRequestAt = 0;
+          vpnLaunch.requestedAt = 0;
           this.vpnStartTimedOut = false;
         } else if (!this.status.running && ((staleTransition && startPhase) ||
           (requestExpired && (!transition || staleTransition)))) {
           if (!this.vpnStartTimedOut) {
             this.appendDebugLog('==/vpn_ui/start_timeout/');
           }
-          this.lastStartRequestAt = 0;
+          vpnLaunch.requestedAt = 0;
           this.vpnStartTimedOut = true;
         }
       }
@@ -6950,7 +6958,8 @@ struct Index {
   }
 
   private async startVpn(auto: boolean = false, restart: boolean = false): Promise<void> {
-    if (this.busy || (!this.status.running && Date.now() - this.lastStartRequestAt < START_SETTLE_GRACE_MS)) {
+    if (this.pageDisposed || this.busy ||
+      (!this.status.running && Date.now() - vpnLaunch.requestedAt < START_SETTLE_GRACE_MS)) {
       return;
     }
 
@@ -6971,6 +6980,10 @@ struct Index {
       await this.stopDnsProxy();
     }
 
+    if (this.pageDisposed) {
+      return;
+    }
+    const seq = vpnLaunch.claim();
     this.busy = true;
     this.errorText = '';
     const wasRunning: boolean = this.status.running;
@@ -6979,7 +6992,7 @@ struct Index {
     try {
       if (restart && wasRunning) {
         await vpnExtension.stopVpnExtensionAbility(this.buildVpnWant());
-      } else if ((recoverTimedOutStart || this.pendingVpnStart !== undefined) && !wasRunning) {
+      } else if ((recoverTimedOutStart || vpnLaunch.pendingStart !== undefined) && !wasRunning) {
         try {
           const stopped = await this.waitForVpnRequest(vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
           if (!stopped) {
@@ -6992,10 +7005,13 @@ struct Index {
         }
         // Even after requesting a stop, the original start call may still be
         // awaiting the system response. Never enqueue another start over it.
-        if (this.pendingVpnStart !== undefined) {
+        if (vpnLaunch.pendingStart !== undefined) {
           this.vpnStartTimedOut = true;
           return;
         }
+      }
+      if (this.pageDisposed || !vpnLaunch.owns(seq)) {
+        return;
       }
       if (!this.writeRuntimeRules(this.rulesText)) {
         throw new Error('Failed to write rules file');
@@ -7017,6 +7033,21 @@ struct Index {
       if (this.persistentNotificationEnabled) {
         await this.ensureNotificationPermission();
       }
+      if (this.pageDisposed || !vpnLaunch.owns(seq)) {
+        return;
+      }
+      // A sequence check can prevent a late probe from issuing a stop, but
+      // cannot cancel a stop the system has already accepted.
+      if (vpnLaunch.probeStop !== undefined && !(await this.waitForVpnRequest(vpnLaunch.probeStop))) {
+        this.appendDebugLog('==/vpn_ui/start_wait_probe_stop_timeout/');
+        this.showPermissionProbeTimeout();
+        return;
+      }
+      // While waiting for notification permission or probe teardown, the
+      // extension may have confirmed that it is already running.
+      if (this.pageDisposed || !vpnLaunch.owns(seq) || (!wasRunning && this.status.running)) {
+        return;
+      }
       this.rulesDirty = false;
       hilog.info(
         DOMAIN,
@@ -7026,19 +7057,15 @@ struct Index {
         this.queryLogFilePath
       );
       this.appendDebugLog(`==/vpn_ui/start_request/ rules=${this.rulesFilePath} query=${this.queryLogFilePath}`);
-      this.lastStartRequestAt = Date.now();
       const startRequest = vpnExtension.startVpnExtensionAbility(this.buildVpnWant());
-      this.pendingVpnStart = startRequest;
-      const clearPendingStart = () => {
-        if (this.pendingVpnStart === startRequest) {
-          this.pendingVpnStart = undefined;
-        }
-      };
-      void startRequest.then(clearPendingStart, clearPendingStart);
+      vpnLaunch.trackStart(startRequest);
       if (!(await this.waitForVpnRequest(startRequest))) {
-        this.lastStartRequestAt = 0;
+        vpnLaunch.requestedAt = 0;
         this.vpnStartTimedOut = true;
         this.appendDebugLog('==/vpn_ui/start_api_timeout/');
+        return;
+      }
+      if (this.pageDisposed || !vpnLaunch.owns(seq)) {
         return;
       }
       hilog.info(DOMAIN, TAG, '%{public}s', '==/vpn_ui/start_resolved/');
@@ -7064,7 +7091,9 @@ struct Index {
       hilog.error(DOMAIN, TAG, '==/vpn_ui/start_error/ %{public}s', message);
       this.appendDebugLog(`==/vpn_ui/start_error/ ${message}`);
       // Close the settle window without overwriting extension state.
-      this.lastStartRequestAt = 0;
+      if (vpnLaunch.owns(seq)) {
+        vpnLaunch.requestedAt = 0;
+      }
       if (!wasRunning) {
         this.status = this.buildInactiveStatus();
       }
@@ -7074,22 +7103,59 @@ struct Index {
     }
   }
 
-  private async canEnableAutoStartFilter(): Promise<boolean> {
-    // Never stop a live VPN to check a permission it already has.
-    if (this.proxyModeEnabled || this.status.running) {
-      return true;
-    }
+  private showPermissionProbeTimeout(): void {
+    const message = this.tri('VPN permission check timed out. Try again later.',
+      'VPN 授权检查超时，请稍后重试。', 'VPN 授權檢查逾時，請稍後重試。');
+    this.keepAliveStatusText = message;
+    try {
+      this.ensurePromptAction()?.showToast({ message });
+    } catch (_) {}
+  }
+
+  private async probeVpnPermission(seq: number): Promise<void> {
     const probe: Want = {
       bundleName: VPN_BUNDLE_NAME,
       moduleName: VPN_MODULE_NAME,
       abilityName: VPN_ABILITY_NAME,
       parameters: { permissionProbe: true },
     };
+    await vpnExtension.startVpnExtensionAbility(probe);
+    // Only clean up our own probe. A newer start or retry owns the extension.
+    if (!vpnLaunch.owns(seq) || this.status.running) {
+      return;
+    }
+    this.appendDebugLog('==/vpn_ui/auto_start_permission_granted/');
+    await vpnLaunch.trackProbeStop(vpnExtension.stopVpnExtensionAbility(probe));
+  }
+
+  private async canEnableAutoStartFilter(): Promise<boolean> {
+    // Never stop a live VPN to check a permission it already has.
+    if (this.proxyModeEnabled || this.status.running) {
+      return true;
+    }
     this.busy = true;
+    const seq = vpnLaunch.claim();
     try {
-      await vpnExtension.startVpnExtensionAbility(probe);
-      this.appendDebugLog('==/vpn_ui/auto_start_permission_granted/');
-      await vpnExtension.stopVpnExtensionAbility(probe);
+      if (vpnLaunch.probeStop !== undefined && !(await this.waitForVpnRequest(vpnLaunch.probeStop))) {
+        this.showPermissionProbeTimeout();
+        return false;
+      }
+      if (this.pageDisposed || !vpnLaunch.owns(seq)) {
+        return false;
+      }
+      if (this.status.running) {
+        return true;
+      }
+      const completed = await this.waitForVpnRequest(this.probeVpnPermission(seq));
+      if (!vpnLaunch.owns(seq)) {
+        return false;
+      }
+      if (!completed) {
+        this.appendDebugLog('==/vpn_ui/auto_start_permission_timeout/');
+        this.showPermissionProbeTimeout();
+        return false;
+      }
+      this.keepAliveStatusText = this.keepAliveModeSummary(false);
       return true;
     } catch (err) {
       const message = this.errorMessage(err);
@@ -7103,10 +7169,15 @@ struct Index {
   }
 
   private async onAutoStartFilterChange(enabled: boolean): Promise<void> {
-    if (!this.canChangeFilterSettings() || enabled === this.autoStartFilterEnabled) {
+    // Disabling only changes the next launch. It must remain possible even
+    // when the current VPN request has timed out without a system response.
+    if (enabled === this.autoStartFilterEnabled || (enabled && !this.canChangeFilterSettings())) {
       return;
     }
     if (enabled && !(await this.canEnableAutoStartFilter())) {
+      return;
+    }
+    if (this.pageDisposed) {
       return;
     }
     const previous = this.autoStartFilterEnabled;
@@ -7122,7 +7193,16 @@ struct Index {
     // VPN. activeRunning() is mode-aware so we don't re-start something already up.
     // While the launch snapshot is unconfirmed, hold the decision (re-invoked by
     // the refresh ticks): starting now could double-start a live extension.
-    if (!this.autoStartPending || this.showFirstRunDisclaimer || this.launchStatusPending || this.homeStarting()) {
+    if (this.pageDisposed || !this.autoStartPending || this.showFirstRunDisclaimer || this.launchStatusPending) {
+      return;
+    }
+    // An earlier page has already requested startup. Don't prompt again if
+    // the user rejects that request after the page has been recreated.
+    if (vpnLaunch.pendingStart !== undefined) {
+      this.autoStartPending = false;
+      return;
+    }
+    if (this.homeStarting()) {
       return;
     }
     this.autoStartPending = false;
@@ -7132,11 +7212,8 @@ struct Index {
     if (this.proxyModeEnabled) {
       await this.startDnsProxy();
     } else {
-      // Keep the optimistic state in the UI. Only the extension can confirm
-      // that VPN setup has actually begun.
-      if (this.keepAliveModeList().length > 0) {
-        this.status = this.updatedStatus('starting', this.t('autoStarting'));
-      }
+      // startVpn rechecks homeStarting() after confirmation. Let it set busy
+      // and the starting phase so the launch doesn't block its own request.
       await this.startVpn();
     }
   }
@@ -7148,7 +7225,7 @@ struct Index {
 
     this.autoStartPending = false;
     this.vpnDesiredRunning = false;  // user intent: stay down, no watchdog restart
-    this.lastStartRequestAt = 0;  // close the start-settle window
+    vpnLaunch.requestedAt = 0;  // close the start-settle window
     this.vpnStartTimedOut = false;
     this.busy = true;
     // Surface the teardown immediately: the system VPN takes a moment to close,
@@ -7901,7 +7978,7 @@ struct Index {
   private canStartManually(proxy: boolean): boolean {
     // While the dialog was open, a watchdog restart or a settings import may
     // have changed the selected service. Discard a stale confirmation.
-    return proxy === this.proxyModeEnabled && !this.busy && !this.stopping && !this.autoRestarting &&
+    return !this.pageDisposed && proxy === this.proxyModeEnabled && !this.busy && !this.stopping && !this.autoRestarting &&
       !this.launchStatusPending && !this.homeStarting() && !this.status.running && !(proxy && this.dnsProxyRunning);
   }
 
@@ -7961,7 +8038,10 @@ struct Index {
         }
       }
 
-      this.lastStartRequestAt = Date.now();
+      if (this.pageDisposed) {
+        return;
+      }
+      this.lastProxyStartAt = Date.now();
       let err: string | undefined;
       if (this.fullModeEnabled) {
         // Full engine: AdGuardHome as a standalone DNS server (serves UDP + TCP).
@@ -8009,7 +8089,7 @@ struct Index {
       this.errorText = message;
       this.dnsProxyRunning = false;
       this.dnsProxyStatusText = message;
-      this.lastStartRequestAt = 0;  // failed start: close the settle window
+      this.lastProxyStartAt = 0;  // failed start: close the settle window
       this.appendDebugLog(`==/vpn_ui/dns_proxy_error/ ${message}`);
     } finally {
       this.busy = false;
@@ -8056,7 +8136,7 @@ struct Index {
     }
     this.autoStartPending = false;
     this.dnsProxyDesiredRunning = false;  // user intent: stay down, no watchdog restart
-    this.lastStartRequestAt = 0;  // close the start-settle window
+    this.lastProxyStartAt = 0;  // close the start-settle window
     this.busy = true;
     try {
       const err: string | undefined = vpnclientbridge.stopDnsFilter();
@@ -8344,7 +8424,8 @@ struct Index {
     // Within the settle window after a start request, keep the "starting" face
     // through the extension's transient intermediate phases ('creating', or
     // 'stopped' while a restart tears the old instance down).
-    if (Date.now() - this.lastStartRequestAt < START_SETTLE_GRACE_MS) {
+    const requestedAt = this.proxyModeEnabled ? this.lastProxyStartAt : vpnLaunch.requestedAt;
+    if (Date.now() - requestedAt < START_SETTLE_GRACE_MS) {
       return true;
     }
     return !this.proxyModeEnabled
@@ -13179,7 +13260,7 @@ struct Index {
         this.SettingsIconText({ glyph: '⚡', iconBg: this.isDarkModeActive() ? '#22324A' : '#EEF3FA', iconFg: '#2B5B95',
           title: this.t('autoStartFilter'), desc: this.t('autoStartFilterHint') })
         Toggle({ type: ToggleType.Switch, isOn: this.autoStartFilterEnabled })
-          .enabled(this.canChangeFilterSettings())
+          .enabled(this.autoStartFilterEnabled || this.canChangeFilterSettings())
           .onChange((value: boolean) => {
             this.onAutoStartFilterChange(value).catch((err: BusinessError) => {
               this.errorText = this.errorMessage(err);
