@@ -43,15 +43,25 @@ sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.settimeout(2)
 
 
-def ask(name, qtype):
+def start(web=False):
+    return lib.AdGuardHomeStart(
+        bytes(p / "agh.yaml"), bytes(p), bytes(p / "agh.log"), int(web)
+    )
+
+
+def send_query(name, qtype):
     b = (
         bytes.fromhex("010001000001000000000000")
         + b"".join(bytes([len(s)]) + s.encode() for s in name.split("."))
         + struct.pack("!BHH", 0, qtype, 1)
     )
     sock.sendto(b, ("127.0.0.1", 38564))
+
+
+def ask(name, qtype, rcode=0):
+    send_query(name, qtype)
     a = sock.recv(4096)
-    assert a[3] & 15 == 0, (name, a)
+    assert a[3] & 15 == rcode, (name, a)
     return a[-(4 if qtype == 1 else 16) :] == bytes(4 if qtype == 1 else 16)
 
 
@@ -93,11 +103,6 @@ filtering:
 user_rules: {json.dumps(rules if not cycle else ['||other.test^','! hcs:custom','||x.test^'])}
 """
         )
-        def start(web=False):
-            return lib.AdGuardHomeStart(
-                bytes(p / "agh.yaml"), bytes(p), bytes(p / "agh.log"), int(web)
-            )
-
         # A network rebuild can race another listener. Release its port and
         # retry in the same process and work directory, with no extra Stop.
         with socket.socket() as busy:
@@ -150,6 +155,92 @@ user_rules: {json.dumps(rules if not cycle else ['||other.test^','! hcs:custom',
         print("after stop", len(log.read_text().splitlines()))
         assert len(log.read_text().splitlines()) == 110 + 2 * cycle
 print("PASS: custom precedence, log batching and restart")
+
+# Exercise the packaged YAML mode, including route selection and failover.
+calls = []
+first_attempt = threading.Event()
+
+
+def upstream(label, rcode):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    listener.bind(("127.0.0.1", 0))
+
+    def reply():
+        while True:
+            data, peer = listener.recvfrom(4096)
+            calls.append(label)
+            if label == "timeout":
+                first_attempt.set()
+            if rcode is not None:
+                end = data.index(b"\0", 12) + 5
+                listener.sendto(data[:2] + bytes([0x81, 0x80 | rcode]) +
+                                bytes.fromhex("0001000000000000") + data[12:end], peer)
+
+    threading.Thread(target=reply, daemon=True).start()
+    return f"127.0.0.1:{listener.getsockname()[1]}"
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    p = Path(tmp)
+    unused = upstream("unused", 0)
+    servers = [upstream("timeout", None), upstream("failure", 2), upstream("ok", 0),
+               unused, "[/lan/]" + upstream("local", 3), "[/lan/]" + unused]
+    silent = [f"silent{i}" for i in range(6)]
+    servers.extend("[/slow/]" + upstream(label, None) for label in silent)
+    servers.append("[/slow/]" + upstream("last", 0))
+    # Complete the TCP connect but never answer the TLS handshake.
+    stalled = socket.socket()
+    stalled.bind(("127.0.0.1", 0))
+    stalled.listen()
+    servers.extend([f"[/dot/]tls://127.0.0.1:{stalled.getsockname()[1]}",
+                    "[/dot/]" + upstream("dot-backup", 0)])
+    (p / "agh.yaml").write_text(f"""schema_version: 29
+http:
+  address: 127.0.0.1:38944
+dns:
+  bind_hosts: [127.0.0.1]
+  port: 38564
+  upstream_mode: "sequential"
+  upstream_timeout: 1s
+  upstream_dns: {json.dumps(servers)}
+  use_private_ptr_resolvers: false
+  cache_size: 0
+filters: []
+""")
+    err = start()
+    assert not err, err
+    try:
+        sock.settimeout(6)
+        for host in ["one.test", "two.test"]:
+            calls.clear()
+            ask(host, 1)
+            assert calls == ["timeout", "failure", "ok"], calls
+        # The VPN relay stops waiting at six seconds. Repeating the same
+        # unresponsive address must not consume the next server's time.
+        calls.clear()
+        ask("many.slow", 1)
+        assert calls == silent + ["last"], calls
+        calls.clear()
+        ask("handshake.dot", 1)
+        assert calls == ["dot-backup"], calls
+        stalled.settimeout(1)
+        with stalled.accept()[0] as peer:
+            peer.settimeout(1)
+            assert peer.recv(1), "DoT connection did not send a handshake"
+        calls.clear()
+        ask("printer.lan", 1, 3)
+        assert calls == ["local"], calls
+        calls.clear()
+        first_attempt.clear()
+        send_query("stopping.test", 1)
+        assert first_attempt.wait(1)
+    finally:
+        stalled.close()
+        assert not lib.AdGuardHomeStop()
+    # Stopping mid-query must not retry or advance to the next server.
+    time.sleep(1.4)
+    assert calls == ["timeout"], calls
+    print("PASS: sequential failover, first success and domain-specific NXDOMAIN")
 sock.close()
 
 # Rejected UDP destinations must not exhaust the association.

@@ -1,0 +1,9 @@
+--- a/upstreams.go
++++ b/upstreams.go
+@@ -136,4 +136,6 @@
+ ) (err error) {
+ 	switch upstreamMode {
++	case "sequential":
++		conf.UpstreamMode = "sequential"
+ 	case UpstreamModeParallel:
+ 		conf.UpstreamMode = proxy.UpstreamModeParallel

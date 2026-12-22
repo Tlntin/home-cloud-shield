@@ -1,0 +1,101 @@
+--- a/dot.go
++++ b/dot.go
+@@ -89,6 +89,21 @@
+ func (p *dnsOverTLS) Address() string { return p.addr.String() }
+ 
++// A sequential attempt shares the TLS pool, but its deadline belongs to
++// this request alone. Never copy the connection slice or mutex.
++type sequentialDoT struct {
++	*dnsOverTLS
++	budget time.Duration
++}
++
++func (a *sequentialDoT) Exchange(req *dns.Msg) (*dns.Msg, error) {
++	return a.exchange(req, time.Now().Add(a.budget))
++}
++
+ // Exchange implements the [Upstream] interface for *dnsOverTLS.
+ func (p *dnsOverTLS) Exchange(req *dns.Msg) (reply *dns.Msg, err error) {
++	return p.exchange(req, time.Time{})
++}
++
++func (p *dnsOverTLS) exchange(req *dns.Msg, deadline time.Time) (reply *dns.Msg, err error) {
+ 	h, err := p.getDialer()
+ 	if err != nil {
+@@ -96,5 +111,10 @@
+ 	}
+ 
+-	conn, err := p.conn(h)
++	var conn net.Conn
++	if deadline.IsZero() {
++		conn, err = p.conn(h)
++	} else {
++		conn, err = p.connUntil(h, deadline)
++	}
+ 	if err != nil {
+ 		return nil, fmt.Errorf("getting conn to %s: %w", p.addr, err)
+@@ -110,6 +130,10 @@
+ 		p.logger.Debug("dot got bad conn from pool", "addr", p.addr, slogutil.KeyError, err)
+ 
++		if !deadline.IsZero() && !time.Now().Before(deadline) {
++			return nil, err
++		}
++
+ 		// Retry.
+-		conn, err = tlsDial(h, p.tlsConf.Clone())
++		conn, err = tlsDialUntil(h, p.tlsConf.Clone(), deadline)
+ 		if err != nil {
+ 			return nil, fmt.Errorf(
+@@ -153,8 +177,12 @@
+ // dials a new one otherwise.
+ func (p *dnsOverTLS) conn(h bootstrap.DialHandler) (conn net.Conn, err error) {
++	return p.connUntil(h, time.Time{})
++}
++
++func (p *dnsOverTLS) connUntil(h bootstrap.DialHandler, deadline time.Time) (conn net.Conn, err error) {
+ 	// Dial a new connection outside the lock, if needed.
+ 	defer func() {
+ 		if conn == nil {
+-			conn, err = tlsDial(h, p.tlsConf.Clone())
++			conn, err = tlsDialUntil(h, p.tlsConf.Clone(), deadline)
+ 			err = errors.Annotate(err, "connecting to %s: %w", p.tlsConf.ServerName)
+ 		}
+@@ -171,5 +199,8 @@
+ 	p.conns, conn = p.conns[:l-1], p.conns[l-1]
+ 
+-	err = conn.SetDeadline(time.Now().Add(dialTimeout))
++	if deadline.IsZero() {
++		deadline = time.Now().Add(dialTimeout)
++	}
++	err = conn.SetDeadline(deadline)
+ 	if err != nil {
+ 		p.logger.Debug("dot upstream setting deadline to conn from pool", slogutil.KeyError, err)
+@@ -219,7 +250,17 @@
+ // dialContext function to get connection.
+ func tlsDial(dialContext bootstrap.DialHandler, conf *tls.Config) (c *tls.Conn, err error) {
++	return tlsDialUntil(dialContext, conf, time.Time{})
++}
++
++func tlsDialUntil(dialContext bootstrap.DialHandler, conf *tls.Config, deadline time.Time) (c *tls.Conn, err error) {
+ 	// We're using bootstrapped address instead of what's passed to the
+ 	// function.
+-	rawConn, err := dialContext(context.Background(), networkTCP, "")
++	ctx := context.Background()
++	if !deadline.IsZero() {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithDeadline(ctx, deadline)
++		defer cancel()
++	}
++	rawConn, err := dialContext(ctx, networkTCP, "")
+ 	if err != nil {
+ 		return nil, err
+@@ -229,5 +270,8 @@
+ 	// handshake dialTimeout will be used as connection deadLine.
+ 	conn := tls.Client(rawConn, conf)
+-	err = conn.SetDeadline(time.Now().Add(dialTimeout))
++	if deadline.IsZero() {
++		deadline = time.Now().Add(dialTimeout)
++	}
++	err = conn.SetDeadline(deadline)
+ 	if err != nil {
+ 		// Must not happen in normal circumstances.

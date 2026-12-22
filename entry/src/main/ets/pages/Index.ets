@@ -1,6 +1,7 @@
 import { advancedResolver, DEFAULT_RESOLVER, dnsCards, DnsServer, moveResolverUp, plainResolver,
-  effectiveResolvers, resolverList, selectedResolvers, probeBootstrap, probeTargets, rankResolvers,
-  ResolverLatency } from '../data/DnsServers';
+  effectiveResolvers, resolverList, resolverLibraryNames, selectedResolvers, probeBootstrap, probeTargets, rankResolvers,
+  isPreset, normalizeUpstreamMode, ProxyPortBinding, ResolverLatency, ResolverName, selectProxyPort,
+  setResolverName, upstreamModeYaml } from '../data/DnsServers';
 import { VpnLaunchState } from '../data/VpnLaunchState';
 import { recoverableVpnFailure, VPN_BACKGROUND_CHECK_MS, VPN_BACKGROUND_STALE_MS, vpnHealth,
   VpnHeartbeat, vpnStoppedSince } from '../data/VpnHealth';
@@ -118,6 +119,9 @@ const LAUNCH_STATUS_GRACE_MS = 5000;
 // "starting" instead of flashing "stopped".
 const START_SETTLE_GRACE_MS = 15000;
 const vpnLaunch = new VpnLaunchState();
+// The in-process proxy may outlive the page that started it.
+let dnsProxyBinding: ProxyPortBinding | undefined;
+let aghHttpBinding: ProxyPortBinding | undefined;
 const STATUS_FILE_NAME = 'status.json';
 const RULES_FILE_NAME = 'filters.txt';
 const QUERY_LOG_FILE_NAME = 'dns_queries.jsonl';
@@ -799,7 +803,7 @@ interface AghProxyStats {
 // Full-mode AdGuardHome advanced DNS settings.
 interface AdvancedDnsConfig {
   blockingMode: string;   // default | nxdomain | refused | null_ip
-  upstreamMode: string;   // load_balance | parallel | fastest_addr
+  upstreamMode: string;   // load_balance | parallel | fastest_addr | sequential
   enableDnssec: boolean;
   cacheEnabled: boolean;
   cacheSizeMb: number;
@@ -877,6 +881,8 @@ interface PersistState {
   blockIpv6Connections?: boolean;
   upstreamDnsIp?: string;
   savedResolvers?: string[];
+  resolverNames?: ResolverName[];
+  autoSortResolvers?: boolean;
   probeOnNetworkChange?: boolean;
   upstreamAutoEnabled?: boolean;
   logRetentionDays?: number;
@@ -954,6 +960,10 @@ interface ConfigRuleProfile {
 interface ConfigAppSettings {
   upstreamDns?: string;
   upstreamAuto?: boolean;
+  savedResolvers?: string[];
+  resolverNames?: ResolverName[];
+  autoSortResolvers?: boolean;
+  probeOnNetworkChange?: boolean;
   fullMode?: boolean;
   blockAaaa?: boolean;
   blockIpv6Connections?: boolean;
@@ -1205,6 +1215,12 @@ struct Index {
   @State private blockIpv6Connections: boolean = false;
   @State upstreamDnsInput: string = '';
   @State private savedResolvers: string[] = [];
+  @State private resolverNames: ResolverName[] = [];
+  @State private autoSortResolvers: boolean = false;
+  @State private newResolverName: string = '';
+  @State private renameVisible: boolean = false;
+  @State private renameAddress: string = '';
+  @State private renameDraft: string = '';
   @State private resolverDisplayOrder: string[] = [];
   @State private probeOnNetworkChange: boolean = false;
   @State private probeBatch: number = 0;
@@ -1251,8 +1267,8 @@ struct Index {
   @State aghWebEnabled: boolean = false;
   // Actual bound ports while the DNS proxy runs (may differ from the configured
   // values when those were busy and auto-incremented). 0 = use the configured.
-  @State dnsProxyActivePort: number = 0;
-  @State aghActiveHttpPort: number = 0;
+  @State dnsProxyActivePort: number = dnsProxyBinding?.actual ?? 0;
+  @State aghActiveHttpPort: number = aghHttpBinding?.actual ?? 0;
   @State showAghWebSheet: boolean = false;
   // Shared subscriptions and full-mode DNS settings.
   @State filterSubscriptions: FilterSubscription[] = [];
@@ -1656,11 +1672,9 @@ struct Index {
     const def: AdvancedDnsConfig = defaultAdvancedDnsConfig();
     const blockingOk: boolean = raw?.blockingMode === 'default' || raw?.blockingMode === 'nxdomain'
       || raw?.blockingMode === 'refused' || raw?.blockingMode === 'null_ip';
-    const upstreamOk: boolean = raw?.upstreamMode === 'load_balance' || raw?.upstreamMode === 'parallel'
-      || raw?.upstreamMode === 'fastest_addr';
     return {
       blockingMode: blockingOk ? raw.blockingMode : def.blockingMode,
-      upstreamMode: upstreamOk ? raw.upstreamMode : def.upstreamMode,
+      upstreamMode: normalizeUpstreamMode(raw?.upstreamMode),
       enableDnssec: typeof raw?.enableDnssec === 'boolean' ? raw.enableDnssec : def.enableDnssec,
       cacheEnabled: typeof raw?.cacheEnabled === 'boolean' ? raw.cacheEnabled : def.cacheEnabled,
       cacheSizeMb: typeof raw?.cacheSizeMb === 'number' && raw.cacheSizeMb >= 0
@@ -2309,6 +2323,10 @@ struct Index {
     const app: ConfigAppSettings = {
       upstreamDns: this.upstreamDnsInput,
       upstreamAuto: this.upstreamAutoEnabled,
+      savedResolvers: this.savedResolvers,
+      resolverNames: resolverLibraryNames(this.upstreamDnsInput, this.savedResolvers, this.resolverNames),
+      autoSortResolvers: this.autoSortResolvers,
+      probeOnNetworkChange: this.probeOnNetworkChange,
       fullMode: this.fullModeEnabled,
       blockAaaa: this.blockAaaa,
       blockIpv6Connections: this.blockIpv6Connections,
@@ -2536,6 +2554,21 @@ struct Index {
     }
     if (typeof app.upstreamAuto === 'boolean') {
       this.upstreamAutoEnabled = app.upstreamAuto;
+    }
+    if (Array.isArray(app.savedResolvers)) {
+      const active = new Set<string>(resolverList(this.upstreamDnsInput));
+      this.savedResolvers = Array.from(new Set<string>(app.savedResolvers.filter((value: string) =>
+        typeof value === 'string' && !/[\s,;]/.test(value) && !active.has(value) && !isPreset(value) &&
+        (plainResolver(value) || advancedResolver(value)))));
+    }
+    if (Array.isArray(app.resolverNames)) {
+      this.resolverNames = resolverLibraryNames(this.upstreamDnsInput, this.savedResolvers, app.resolverNames);
+    }
+    if (typeof app.autoSortResolvers === 'boolean') {
+      this.autoSortResolvers = app.autoSortResolvers;
+    }
+    if (typeof app.probeOnNetworkChange === 'boolean') {
+      this.probeOnNetworkChange = app.probeOnNetworkChange;
     }
     if (typeof app.fullMode === 'boolean') {
       this.fullModeEnabled = app.fullMode;
@@ -2824,6 +2857,10 @@ struct Index {
     const advancedDns = this.advancedDns;
     const upstreamDns = this.upstreamDnsInput;
     const upstreamAuto = this.upstreamAutoEnabled;
+    const savedResolvers = this.savedResolvers;
+    const resolverNames = this.resolverNames;
+    const autoSortResolvers = this.autoSortResolvers;
+    const probeOnNetworkChange = this.probeOnNetworkChange;
     const fullMode = this.fullModeEnabled;
     const blockAaaa = this.blockAaaa;
     const blockIpv6Connections = this.blockIpv6Connections;
@@ -2863,6 +2900,10 @@ struct Index {
       this.advancedDns = advancedDns;
       this.upstreamDnsInput = upstreamDns;
       this.upstreamAutoEnabled = upstreamAuto;
+      this.savedResolvers = savedResolvers;
+      this.resolverNames = resolverNames;
+      this.autoSortResolvers = autoSortResolvers;
+      this.probeOnNetworkChange = probeOnNetworkChange;
       this.fullModeEnabled = fullMode;
       this.blockAaaa = blockAaaa;
       this.blockIpv6Connections = blockIpv6Connections;
@@ -3143,6 +3184,9 @@ struct Index {
   }
 
   private upstreamModeLabel(mode: string): string {
+    if (mode === 'sequential') {
+      return this.tri('In order', '按顺序尝试', '按順序嘗試');
+    }
     if (mode === 'parallel') {
       return this.tri('Parallel', '并行', '並行');
     }
@@ -3900,6 +3944,18 @@ struct Index {
     }
   }
 
+  private updateAutoSort(enabled: boolean): void {
+    const previous = this.autoSortResolvers;
+    if (enabled === previous) {
+      return;
+    }
+    this.autoSortResolvers = enabled;
+    if (this.savePreference(() => { this.autoSortResolvers = previous; }) && enabled &&
+      this.probeBatch === 0 && probeTargets(this.upstreamDnsInput, this.fullModeEnabled).length >= 2) {
+      void this.runProbe();
+    }
+  }
+
   private async runProbe(): Promise<void> {
     if (this.probeBatch !== 0 || !this.pageVisible || !this.probePanelVisible) {
       return;
@@ -3939,6 +3995,10 @@ struct Index {
       if (ticket === this.probeBatch) {
         vpnclientbridge.endDnsProbe(ticket);
         this.probeBatch = 0;
+        if (this.autoSortResolvers && this.pageVisible && this.probePanelVisible &&
+          this.probeResults.length === targets.length) {
+          this.applyProbeOrder();
+        }
       }
     }
   }
@@ -3970,6 +4030,16 @@ struct Index {
     }
     this.probeInput = this.probeKey();
     this.resolverDisplayOrder = [];
+    if (changed) {
+      if (this.fullModeEnabled) {
+        this.restartFullEngineForConfig();
+      } else if (this.proxyModeEnabled && this.dnsProxyRunning) {
+        const upstream = effectiveResolvers(this.upstreamDnsInput, false).join('\n');
+        if (vpnclientbridge.setUpstreamDns(upstream) !== undefined) {
+          this.restartActiveFilter();
+        }
+      }
+    }
     this.ensurePromptAction()?.showToast({ message: changed ?
       this.tri('Sorted by latency', '已按延迟排序', '已按延遲排序') :
       this.tri('Order unchanged', '顺序未变', '順序未變') });
@@ -3983,21 +4053,39 @@ struct Index {
   }
 
   private resolverChoices(): DnsServer[] {
-    return dnsCards(this.upstreamDnsInput, this.savedResolvers, this.fullModeEnabled, this.resolverDisplayOrder);
+    return dnsCards(this.upstreamDnsInput, this.savedResolvers, this.fullModeEnabled, this.resolverDisplayOrder,
+      this.resolverNames);
   }
 
-  private persistResolvers(values: string[], saved: string[]): boolean {
+  private saveResolverName(): void {
+    const item = this.resolverChoices().find((card: DnsServer) => card.value === this.renameAddress);
+    if (!item?.custom || (item.advanced && !this.fullModeEnabled)) {
+      this.renameVisible = false;
+      return;
+    }
+    const previous = this.resolverNames;
+    this.resolverNames = setResolverName(previous, item.value, this.renameDraft);
+    if (this.savePreference(() => { this.resolverNames = previous; })) {
+      this.renameVisible = false;
+    }
+  }
+
+  private persistResolvers(values: string[], saved: string[], names: ResolverName[] = this.resolverNames): boolean {
     const previous = this.upstreamDnsInput;
     const library = this.savedResolvers;
-    this.upstreamDnsInput = values.join('\n');
-    this.savedResolvers = saved.filter((value: string) => !values.includes(value));
-    if (this.upstreamDnsInput === previous) {
-      return this.savePreference(() => { this.savedResolvers = library; });
-    }
-    if (!this.saveUpstreamSettings(() => {
+    const previousNames = this.resolverNames;
+    const rollback = (): void => {
       this.upstreamDnsInput = previous;
       this.savedResolvers = library;
-    })) {
+      this.resolverNames = previousNames;
+    };
+    this.upstreamDnsInput = values.join('\n');
+    this.savedResolvers = saved.filter((value: string) => !values.includes(value));
+    this.resolverNames = names;
+    if (this.upstreamDnsInput === previous) {
+      return this.savePreference(rollback);
+    }
+    if (!this.saveUpstreamSettings(rollback)) {
       return false;
     }
     this.resolverError = '';
@@ -4023,9 +4111,10 @@ struct Index {
     } else {
       values.push(item.value);
     }
-    const preserveResults = action === 'move' && this.probeInput === this.probeKey();
+    const preserveResults = action === 'move' && this.probeBatch === 0 && this.probeInput === this.probeKey();
     const order = action === 'toggle' ? this.resolverChoices().map((card: DnsServer) => card.value) : [];
-    if (this.persistResolvers(values, saved)) {
+    const names = action === 'delete' ? setResolverName(this.resolverNames, item.value, '') : this.resolverNames;
+    if (this.persistResolvers(values, saved, names)) {
       this.resolverDisplayOrder = order;
       if (!preserveResults) {
         this.resetProbe();
@@ -4033,6 +4122,11 @@ struct Index {
         this.probeInput = this.probeKey();
       }
     }
+  }
+
+  private canNameNewResolver(): boolean {
+    const entries = resolverList(this.resolverDraft);
+    return entries.length <= 1 && !isPreset(entries[0] ?? '');
   }
 
   private addResolvers(): void {
@@ -4051,10 +4145,13 @@ struct Index {
         values.push(entry);
       }
     }
-    if (this.persistResolvers(values, this.savedResolvers)) {
+    const names = entries.length === 1 && this.newResolverName.trim() ?
+      setResolverName(this.resolverNames, entries[0], this.newResolverName) : this.resolverNames;
+    if (this.persistResolvers(values, this.savedResolvers, names)) {
       this.resolverDisplayOrder = [];
       this.resetProbe();
       this.resolverDraft = '';
+      this.newResolverName = '';
       this.editingResolvers = false;
     }
   }
@@ -4084,53 +4181,12 @@ struct Index {
     return true;
   }
 
-  // DNS-proxy mode resolves the upstream in THIS process (no VPN extension), so
-  // it needs its own query of the system/router resolvers for auto mode. Filters
-  // out loopback, IPv6 link-local, and unusable entries (mirror of the extension).
-  private async queryUnderlyingDnsServers(): Promise<string[]> {
-    const out: string[] = [];
-    try {
-      const netHandle: connection.NetHandle = await connection.getDefaultNet();
-      if (netHandle.netId === 0) {
-        return out;
-      }
-      const props: connection.ConnectionProperties = await connection.getConnectionProperties(netHandle);
-      const servers: connection.NetAddress[] = props.dnses ?? [];
-      servers.forEach((s: connection.NetAddress) => {
-        const ip: string = (s.address ?? '').trim();
-        const lower: string = ip.toLowerCase();
-        if (ip.length === 0 || out.includes(ip)) {
-          return;
-        }
-        if (ip.startsWith('127.') || ip === '::1' || lower.startsWith('fe80') || lower.includes('%')) {
-          return;
-        }
-        if (plainResolver(ip)) {
-          out.push(ip);
-        }
-      });
-    } catch (err) {
-      this.appendDebugLog(`==/vpn_ui/underlying_dns_error/ ${this.errorMessage(err)}`);
-    }
-    return out;
-  }
-
   // Auto upstream is only meaningful in VPN mode, where the extension owns the
   // physical network and can read the system/router DNS. In pure DNS-proxy mode
   // there is no tunnel and no reliable underlying resolver to follow, so the
   // toggle is greyed out and the manual list is always used.
   private upstreamAutoAvailable(): boolean {
     return !this.proxyModeEnabled;
-  }
-
-  // The upstream the DNS-proxy server should use. Auto mode never applies here
-  // (see upstreamAutoAvailable) — proxy mode always uses the manual IP list.
-  private async resolveProxyUpstream(manualList: string): Promise<string> {
-    if (!this.upstreamAutoEnabled || !this.upstreamAutoAvailable()) {
-      return manualList;
-    }
-    const system: string[] = await this.queryUnderlyingDnsServers();
-    return system.length > 0 ? system.join('\n') : manualList;
   }
 
   private onUpstreamAutoChange(value: boolean): void {
@@ -4382,23 +4438,6 @@ struct Index {
         resolve(true);
       }
     });
-  }
-
-  // Find the first free loopback TCP port at or above startPort (scanning up to
-  // maxTries ports). Falls back to startPort when none is found in range — the
-  // real start then surfaces the bind error normally.
-  private async findFreeTcpPort(startPort: number, maxTries: number): Promise<number> {
-    for (let i = 0; i < maxTries; i++) {
-      const p: number = startPort + i;
-      if (p > DNS_PROXY_PORT_MAX) {
-        break;
-      }
-      const free: boolean = await this.isTcpPortFree(p);
-      if (free) {
-        return p;
-      }
-    }
-    return startPort;
   }
 
   // Toggle the embedded AdGuardHome web dashboard. Applies at engine start, so
@@ -6103,6 +6142,11 @@ struct Index {
         this.notificationRefreshSeconds = this.clampNotificationRefreshSeconds(state.notificationRefreshSeconds);
       }
       this.probeOnNetworkChange = state.probeOnNetworkChange === true;
+      this.autoSortResolvers = state.autoSortResolvers === true;
+      if (Array.isArray(state.resolverNames)) {
+        this.resolverNames = state.resolverNames.filter((entry: ResolverName) =>
+          typeof entry?.value === 'string' && typeof entry.name === 'string' && entry.name.trim().length > 0);
+      }
       if (Array.isArray(state.savedResolvers)) {
         this.savedResolvers = state.savedResolvers.filter((entry: string) =>
           typeof entry === 'string' && entry.length > 0);
@@ -6278,6 +6322,8 @@ struct Index {
       blockIpv6Connections: this.blockIpv6Connections,
       upstreamDnsIp: this.upstreamDnsInput,
       savedResolvers: this.savedResolvers,
+      resolverNames: this.resolverNames,
+      autoSortResolvers: this.autoSortResolvers,
       probeOnNetworkChange: this.probeOnNetworkChange,
       upstreamAutoEnabled: this.upstreamAutoEnabled,
       logRetentionDays: this.logRetentionDays,
@@ -8079,7 +8125,7 @@ struct Index {
   // Build a minimal AdGuardHome.yaml for the standalone DNS server. AdGuardHome
   // unmarshals this onto its built-in defaults, so we only emit the loopback
   // binds, our upstreams, enabled online subscriptions, and the user rules.
-  // (Thin validation slice: DNS rewrites / advanced DNS are not wired here yet.)
+  // Use the same upstream strategy as the full VPN engine.
   private buildAghProxyYaml(dnsPort: number, httpPort: number, upstreamSource: string,
     vpnDir: string, workDir: string): string {
     const yamlQuote = (value: string): string => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
@@ -8137,6 +8183,7 @@ struct Index {
       `  aaaa_disabled: ${this.blockAaaa}`,
       '  upstream_dns:',
       upstreamLines,
+      upstreamModeYaml(this.advancedDns.upstreamMode),
       '  bootstrap_dns:',
       bootstrapLines,
       // The proxy app funnels every query through the single 127.0.0.1 source, so
@@ -8239,31 +8286,20 @@ struct Index {
         throw new Error(this.t('saveRulesFailed'));
       }
       this.writeUpstreamFile();
-      // Auto mode (proxy runs in-process, so resolve the system/router DNS here);
-      // otherwise the manual list. Full mode reads this via buildAghProxyYaml below.
-      const upstreamSource: string = await this.resolveProxyUpstream(this.upstreamDnsInput.trim());
-      this.appendDebugLog(`==/vpn_ui/dns_proxy_upstream/ auto=${this.upstreamAutoEnabled} upstream=${upstreamSource.replace(/\n/g, ',')}`);
-      // The lightweight native engine only speaks plain Do53, so strip any
-      // encrypted/advanced entries before handing the list to it.
-      const upstream = effectiveResolvers(upstreamSource, false).join('\n');
-      // Auto-skip busy ports: probe from the configured port upward for a free
-      // loopback TCP port, so a port conflict doesn't fail the start. Full mode
-      // also needs a free panel port (distinct from the DNS port).
+      const free = (port: number): Promise<boolean> => this.isTcpPortFree(port);
       const configuredPort: number = this.dnsProxyPortNumber();
-      const port: number = await this.findFreeTcpPort(configuredPort, 20);
-      let httpPort: number = 0;
-      if (this.fullModeEnabled) {
-        const configuredHttp: number = this.aghHttpPortNumber();
-        const httpStart: number = (configuredHttp === port) ? configuredHttp + 1 : configuredHttp;
-        httpPort = await this.findFreeTcpPort(httpStart, 20);
-        if (httpPort === port) {
-          httpPort = await this.findFreeTcpPort(port + 1, 20);
-        }
-      }
+      const port = await selectProxyPort(configuredPort, this.dnsProxyRunning ? dnsProxyBinding : undefined, free);
+      const configuredHttp = this.aghHttpPortNumber();
+      const httpPort = this.fullModeEnabled ? await selectProxyPort(configuredHttp,
+        this.dnsProxyRunning ? aghHttpBinding : undefined, free, port) : 0;
 
       if (this.pageDisposed) {
         return;
       }
+      // Proxy mode always uses the manual list. Read it after the asynchronous
+      // port checks so a sort completed during startup is included.
+      const upstreamSource = this.upstreamDnsInput.trim();
+      this.appendDebugLog(`==/vpn_ui/dns_proxy_upstream/ upstream=${upstreamSource.replace(/\n/g, ',')}`);
       this.lastProxyStartAt = Date.now();
       let err: string | undefined;
       if (this.fullModeEnabled) {
@@ -8272,7 +8308,9 @@ struct Index {
         const cfgPath: string = `${vpnDir}/${AGH_CONFIG_FILE_NAME}`;
         const workDir: string = `${vpnDir}/${AGH_WORK_DIR_NAME}`;
         const logPath: string = `${vpnDir}/${AGH_LOG_FILE_NAME}`;
-        this.writeTextFile(cfgPath, this.buildAghProxyYaml(port, httpPort, upstreamSource, vpnDir, workDir));
+        if (!this.writeAtomicTextFile(cfgPath, this.buildAghProxyYaml(port, httpPort, upstreamSource, vpnDir, workDir))) {
+          throw new Error(this.configApplyPendingMessage());
+        }
         try {
           fileIo.mkdirSync(workDir, true);
         } catch (_) {
@@ -8281,6 +8319,7 @@ struct Index {
         err = vpnclientbridge.startAghServerOnly(cfgPath, workDir, logPath, port, this.aghWebEnabled);
       } else {
         // Lightweight engine: a DNS server (TCP + UDP) backed by the local matcher.
+        const upstream = effectiveResolvers(upstreamSource, false).join('\n');
         this.appendDebugLog(`==/vpn_ui/dns_proxy_start_request/ engine=lite port=${port} upstream=${upstream}`);
         err = vpnclientbridge.startLwDnsServer('127.0.0.1', port, upstream,
           this.rulesFilePath, this.queryLogFilePath, this.dnsCacheTtlSeconds, this.blockAaaa);
@@ -8289,13 +8328,16 @@ struct Index {
         throw new Error(err);
       }
 
+      dnsProxyBinding = { configured: configuredPort, actual: port };
+      aghHttpBinding = this.fullModeEnabled && this.aghWebEnabled ?
+        { configured: configuredHttp, actual: httpPort } : undefined;
+      this.dnsProxyActivePort = port;
+      this.aghActiveHttpPort = httpPort;
+      this.dnsProxyRunning = true;
       // No VPN extension keeps this process alive, so the continuous task must.
       if (this.keepAliveModeList().length > 0) {
         await this.startLongTaskKeepAlive();
       }
-      this.dnsProxyActivePort = port;
-      this.aghActiveHttpPort = this.fullModeEnabled ? httpPort : 0;
-      this.dnsProxyRunning = true;
       this.syncDnsProxyRunning();
       this.dnsProxyDesiredRunning = true;
       this.dnsProxyStatusText = this.t('dnsProxyRunningStatus', `tcp://127.0.0.1:${port}`);
@@ -8311,6 +8353,7 @@ struct Index {
       const message: string = this.errorMessage(err);
       this.errorText = message;
       this.dnsProxyRunning = false;
+      this.syncDnsProxyRunning();
       this.dnsProxyStatusText = message;
       this.lastProxyStartAt = 0;  // failed start: close the settle window
       this.appendDebugLog(`==/vpn_ui/dns_proxy_error/ ${message}`);
@@ -8371,6 +8414,8 @@ struct Index {
       this.stopLogMaintenanceTimer();
       this.dnsProxyActivePort = 0;
       this.aghActiveHttpPort = 0;
+      dnsProxyBinding = undefined;
+      aghHttpBinding = undefined;
       this.stopProxyNotify();
       this.dnsProxyStatusText = this.t('dnsProxyStoppedStatus');
       this.appendDebugLog('==/vpn_ui/dns_proxy_stopped/');
@@ -10156,7 +10201,9 @@ struct Index {
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.primaryTextColor())
-            Text(this.tri('How queries are sent to upstream resolvers.', '如何向上游解析器发送查询。', '如何向上游解析器發送查詢。'))
+            Text(this.tri('In order tries the next server on timeout or server failure.',
+              '选择「按顺序尝试」后，超时或服务器故障时会按编号尝试下一个地址。',
+              '選擇「按順序嘗試」後，逾時或伺服器故障時會依編號嘗試下一個位址。'))
               .fontSize(12)
               .fontColor(this.secondaryTextColor())
               .width('100%')
@@ -10169,6 +10216,9 @@ struct Index {
               })
               this.ModeChip(this.upstreamModeLabel('fastest_addr'), this.advancedDns.upstreamMode === 'fastest_addr', () => {
                 this.setUpstreamMode('fastest_addr');
+              })
+              this.ModeChip(this.upstreamModeLabel('sequential'), this.advancedDns.upstreamMode === 'sequential', () => {
+                this.setUpstreamMode('sequential');
               })
             }
             .width('100%')
@@ -14083,6 +14133,26 @@ struct Index {
   }
 
   @Builder
+  private RenameResolverSheet() {
+    Column({ space: 12 }) {
+      Text(this.tri('Rename DNS', '修改 DNS 名称', '修改 DNS 名稱'))
+        .fontSize(19).fontWeight(FontWeight.Bold).fontColor(this.primaryTextColor())
+      Text(this.renameAddress).fontSize(13).fontColor(this.secondaryTextColor())
+        .wordBreak(WordBreak.BREAK_ALL).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+      TextInput({ text: this.renameDraft, placeholder: this.tri('Custom', '自定义', '自訂') })
+        .height(46).fontSize(16).maxLength(40).backgroundColor(this.cardSurfaceTone())
+        .onChange((value: string) => { this.renameDraft = value; })
+        .onSubmit(() => this.saveResolverName())
+      Row({ space: 12 }) {
+        Button(this.t('cancel')).layoutWeight(1).height(42).backgroundColor(this.softPanelTone())
+          .fontColor(this.primaryTextColor()).onClick(() => { this.renameVisible = false; })
+        Button(this.tri('Save', '保存', '儲存')).layoutWeight(1).height(42).backgroundColor(this.actionTone())
+          .fontColor(Color.White).onClick(() => this.saveResolverName())
+      }.width('100%')
+    }.width('100%').padding(20).alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private ResolverCard(item: DnsServer) {
     Column({ space: 7 }) {
       Row({ space: 6 }) {
@@ -14094,8 +14164,9 @@ struct Index {
         .width(20).height(20).borderRadius(10)
         .backgroundColor(item.position > 0 ? this.actionTone() : this.softPanelTone())
         .border({ width: item.position > 0 ? 0 : 1.5, color: paletteAlpha(this.secondaryTextColor(), '77') })
-        Text(item.custom ? this.tri('Custom', '自定义', '自訂') : item.name)
+        Text(item.name || this.tri('Custom', '自定义', '自訂'))
           .fontSize(15).minFontSize(11).maxFontSize(15).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Medium).fontColor(this.primaryTextColor()).layoutWeight(1)
         Text(item.protocol).fontSize(10).fontWeight(FontWeight.Medium)
           .fontColor(item.advanced ? this.accentGreenTone() : this.accentBlueTone())
@@ -14124,6 +14195,16 @@ struct Index {
           }
           Blank()
           if (item.custom) {
+            Button() {
+              SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(15).fontColor([this.accentBlueTone()])
+            }
+            .width(32).height(30).backgroundColor(this.softPanelTone())
+            .accessibilityText(this.tri('Rename DNS', '修改 DNS 名称', '修改 DNS 名稱'))
+            .onClick(() => {
+              this.renameAddress = item.value;
+              this.renameDraft = item.name;
+              this.renameVisible = true;
+            })
             Button() {
               SymbolGlyph($r('sys.symbol.trash')).fontSize(15).fontColor([this.secondaryTextColor()])
             }
@@ -14190,6 +14271,13 @@ struct Index {
           .layoutWeight(1).height(36).borderRadius(12).fontSize(14).fontWeight(FontWeight.Medium)
           .fontColor(this.selectedChipTextTone()).backgroundColor(this.selectedChipSurfaceTone())
           .onClick(() => this.applyProbeOrder())
+      }.width('100%')
+      Row({ space: 8 }) {
+        Text(this.tri('Automatically sort after testing', '测速后自动按延迟排序', '測速後自動按延遲排序'))
+          .fontSize(13).fontColor(this.primaryTextColor()).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.autoSortResolvers })
+          .selectedColor(this.actionTone())
+          .onChange((value: boolean) => this.updateAutoSort(value))
       }.width('100%')
       Row({ space: 8 }) {
         Text(this.tri('Retest on network change here', '本页切换网络时自动重测', '本頁切換網路時自動重測'))
@@ -14279,6 +14367,7 @@ struct Index {
             this.editingResolvers = !this.editingResolvers;
             this.resolverError = '';
             this.resolverDraft = '';
+            this.newResolverName = '';
           })
       }.width('100%')
       if (this.editingResolvers) {
@@ -14288,6 +14377,13 @@ struct Index {
           this.tri('IPv4 or IPv6 · one per line', 'IPv4 或 IPv6，每行一个', 'IPv4 或 IPv6，每行一個') })
           .height(80).fontSize(14).width('100%').backgroundColor(this.cardSurfaceTone()).borderRadius(14)
           .onChange((value: string) => { this.resolverDraft = value; this.resolverError = ''; })
+        if (this.canNameNewResolver()) {
+          TextInput({ text: this.newResolverName, placeholder: this.tri('DNS name (optional)', 'DNS 名称（选填）',
+            'DNS 名稱（選填）') })
+            .height(42).fontSize(14).width('100%').maxLength(40)
+            .backgroundColor(this.cardSurfaceTone()).borderRadius(14)
+            .onChange((value: string) => { this.newResolverName = value; })
+        }
         if (this.resolverError.length > 0) {
           Text(this.resolverError).fontSize(12).fontColor(this.queryActionBadgeTextTone('blocked')).width('100%')
         }
@@ -14308,6 +14404,10 @@ struct Index {
       }
     }
     .width('100%').alignItems(HorizontalAlign.Start)
+    .bindSheet(this.renameVisible, this.RenameResolverSheet(), {
+      height: SheetSize.FIT_CONTENT, backgroundColor: this.canvasTone(), showClose: false,
+      onDisappear: () => { this.renameVisible = false; }
+    })
     this.ProbeBar()
     this.ResolverGrid(false)
     this.ResolverGrid(true)

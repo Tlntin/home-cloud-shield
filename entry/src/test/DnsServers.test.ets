@@ -1,9 +1,59 @@
 import { describe, expect, it } from '@ohos/hypium';
 import { advancedResolver, DEFAULT_RESOLVER, dnsCards, DnsServer, effectiveResolvers, moveResolverUp,
-  plainResolver, probeBootstrap, probeTargets, rankResolvers, resolverList } from '../main/ets/data/DnsServers';
+  plainResolver, probeBootstrap, probeTargets, rankResolvers, resolverLibraryNames, resolverList, setResolverName,
+  selectProxyPort, upstreamModeYaml } from '../main/ets/data/DnsServers';
 
 export default function dnsServersTest() {
   describe('dnsServers', () => {
+    it('keeps live proxy ports during sorting and respects port edits and conflicts', 0, async () => {
+      const busy = (port: number): Promise<boolean> => Promise.resolve(port !== 5354 && port !== 5355);
+      const free = (port: number): Promise<boolean> => Promise.resolve(true);
+      expect(await selectProxyPort(5354, { configured: 5354, actual: 5354 }, busy)).assertEqual(5354);
+      expect(await selectProxyPort(5354, { configured: 5354, actual: 5355 }, free)).assertEqual(5355);
+      expect(await selectProxyPort(5354, undefined, busy)).assertEqual(5356);
+      expect(await selectProxyPort(5357, { configured: 5354, actual: 5355 }, busy)).assertEqual(5357);
+      expect(await selectProxyPort(5354, { configured: 5354, actual: 5354 }, busy, 5354)).assertEqual(5356);
+      expect(await selectProxyPort(65535, undefined, free, 65535)).assertEqual(65534);
+    });
+
+    it('renames by address while keeping the active list, preset names and disabled cards intact', 0, () => {
+      const address = 'tls://dot.onedns.net';
+      const before = setResolverName([], address, ' OneDNS DoT ');
+      const after = setResolverName(before, address, 'My DNS');
+      expect(before[0].name).assertEqual('OneDNS DoT');
+      expect(after.length).assertEqual(1);
+      const card = dnsCards(address, [], true, [], after)[0];
+      expect(card.custom).assertTrue();
+      expect(card.name).assertEqual('My DNS');
+      expect(card.value).assertEqual(address);
+      expect(card.position).assertEqual(1);
+      const saved = dnsCards('', [address], false, [address], after)[0];
+      expect(saved.name).assertEqual('My DNS');
+      expect(saved.position).assertEqual(0);
+      expect(setResolverName(after, DEFAULT_RESOLVER, 'Override').length).assertEqual(1);
+      const cleared = setResolverName(after, address, '  ');
+      expect(dnsCards(address, [], true, [], cleared)[0].name).assertEqual('');
+      expect(dnsCards('', [], true, [], after).some((item: DnsServer) => item.value === address)).assertFalse();
+    });
+
+    it('keeps one backup name per current custom server, including disabled entries', 0, () => {
+      const names = resolverLibraryNames('1.1.1.1,' + DEFAULT_RESOLVER, ['tls://dns.example'], [
+        {value: '1.1.1.1', name: ' One '}, {value: '1.1.1.1', name: 'Duplicate'},
+        {value: DEFAULT_RESOLVER, name: 'Preset'}, {value: '9.9.9.9', name: 'Removed'},
+        {value: 'tls://dns.example', name: 'Disabled'}
+      ]);
+      expect(names.length).assertEqual(2);
+      expect(names[0].name).assertEqual('One');
+      expect(names[1].name).assertEqual('Disabled');
+    });
+
+    it('only shortens the upstream timeout for sequential mode and rejects unknown modes', 0, () => {
+      expect(upstreamModeYaml('sequential')).assertEqual('  upstream_mode: "sequential"\n  upstream_timeout: 1s');
+      expect(upstreamModeYaml('parallel')).assertEqual('  upstream_mode: "parallel"');
+      expect(upstreamModeYaml('fastest_addr')).assertEqual('  upstream_mode: "fastest_addr"');
+      expect(upstreamModeYaml('invalid')).assertEqual('  upstream_mode: "load_balance"');
+    });
+
     it('probes only eligible active servers and uses the engine bootstrap fallback', 0, () => {
       const raw = 'tls://dns.example\n[/home.lan/]192.168.1.1\n2001:db8::1';
       expect(probeTargets(raw, true).join(',')).assertEqual('tls://dns.example,2001:db8::1');

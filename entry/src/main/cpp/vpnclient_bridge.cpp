@@ -215,6 +215,7 @@ constexpr int kForwardWorkerCount = 8;
 constexpr size_t kMaxQueuedForwardTasks = 2048;
 constexpr int kUpstreamTimeoutSec = 2;
 constexpr int kUpstreamAttempts = 2;
+constexpr int kEmbeddedDnsWaitMs = 6000;
 
 // Serializes writes back to the TUN fd across the reader thread (blocked
 // responses) and the forward worker threads (upstream responses).
@@ -709,7 +710,7 @@ bool TryGetCachedDnsResponse(const DnsQuestion &question, const uint8_t *query, 
 }
 
 void StoreDnsResponseCache(const DnsQuestion &question, const std::vector<uint8_t> &response, uint64_t session,
-    const Rules &rules, const MatchResult &match)
+    const Rules &rules, const MatchResult &match, const std::vector<std::string> &upstreams)
 {
     // Never keep transient upstream errors or truncated replies for the cache TTL.
     if (response.size() < 12 || (response[2] & 0x82) != 0x80) {
@@ -722,7 +723,9 @@ void StoreDnsResponseCache(const DnsQuestion &question, const std::vector<uint8_
 
     const int64_t nowMs = NowMs();
     std::lock_guard<std::mutex> lock(g_state.mu);
-    if (g_state.dnsCacheTtlSeconds == 0 || rules != g_state.activeRules || (session && session != g_state.session)) {
+    // A lookup started before SetUpstreamDns must not repopulate the cleared cache.
+    if (g_state.dnsCacheTtlSeconds == 0 || rules != g_state.activeRules || (session && session != g_state.session) ||
+        upstreams != g_state.upstreamDnsIps) {
         return;
     }
 
@@ -759,6 +762,48 @@ std::vector<std::string> ParseUpstreamList(const std::string &raw)
         }
     }
     return deduped;
+}
+
+// The embedded resolver handles retries and failover itself. Two unreachable
+// UDP servers can already take four seconds. Wait for its single reply, but
+// let StopDnsFilter wake this wait along with the TUN reader.
+bool WaitForEmbeddedDns(int sock, std::string &error)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kEmbeddedDnsWaitMs);
+    int stopFd;
+    {
+        std::lock_guard<std::mutex> lock(g_state.mu);
+        if (g_state.stopRequested) {
+            error = "DNS relay stopped";
+            return false;
+        }
+        stopFd = g_state.stopEventFd;
+    }
+    pollfd fds[] = {{sock, POLLIN, 0}, {stopFd, POLLIN, 0}};
+    for (;;) {
+        const int remaining = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
+        if (remaining <= 0) {
+            error = "embedded DNS timeout";
+            return false;
+        }
+        const int ready = poll(fds, 2, stopFd >= 0 ? remaining : std::min(remaining, 200));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready == 0 && stopFd < 0) {
+            std::lock_guard<std::mutex> lock(g_state.mu);
+            if (!g_state.stopRequested) {
+                continue;
+            }
+        }
+        if (ready > 0 && fds[1].revents == 0 && (fds[0].revents & POLLIN)) {
+            return true;
+        }
+        error = ready == 0 ? "embedded DNS timeout" : "embedded DNS wait interrupted";
+        return false;
+    }
 }
 
 // Resolve a query against a single upstream over UDP.
@@ -817,20 +862,20 @@ std::vector<uint8_t> ForwardDnsQueryOne(const uint8_t *query, size_t len, const 
         }
     }
 
-    const uint16_t txnId = len >= 2 ? Load16(query) : 0;
-    for (int attempt = 0; attempt < kUpstreamAttempts; ++attempt) {
+    const bool embedded = port != 53 && upstreamDnsIp == "127.0.0.1";
+    const int attempts = embedded ? 1 : kUpstreamAttempts;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
         if (send(sock, query, len, 0) < 0) {
             error = std::string("send upstream failed: ") + std::strerror(errno);
+            break;
+        }
+        if (embedded && !WaitForEmbeddedDns(sock, error)) {
             break;
         }
 
         uint8_t buffer[2048];
         const ssize_t received = recv(sock, buffer, sizeof(buffer), 0);
         if (received > 0) {
-            if (txnId != 0 && received >= 2 && Load16(buffer) != txnId) {
-                error = "upstream response id mismatch";
-                break;
-            }
             error.clear();
             response.assign(buffer, buffer + received);
             break;
@@ -848,28 +893,6 @@ std::vector<uint8_t> ForwardDnsQueryOne(const uint8_t *query, size_t len, const 
     }
 
     close(sock);
-    return response;
-}
-
-// Resolve over UDP, failing over to each upstream in order until one answers.
-// Returns the first non-empty response, or empty if every upstream failed.
-std::vector<uint8_t> ForwardDnsQuery(const uint8_t *query, size_t len, const std::vector<std::string> &upstreams,
-    uint16_t port, std::string &error)
-{
-    if (upstreams.empty()) {
-        error = "no upstream DNS configured";
-        return {};
-    }
-    std::vector<uint8_t> response;
-    for (const std::string &upstream : upstreams) {
-        std::string attemptError;
-        response = ForwardDnsQueryOne(query, len, upstream, port, attemptError);
-        if (!response.empty()) {
-            error.clear();
-            return response;
-        }
-        error = attemptError;
-    }
     return response;
 }
 
@@ -1072,8 +1095,11 @@ void ProcessForwardTask(ForwardTask &task)
 
     const bool upstreamFailed = dnsResponse.empty();
     if (upstreamFailed) {
-        dnsResponse = DnsServerFailure(task.query, task.question);
         std::lock_guard<std::mutex> lock(g_state.mu);
+        if (g_state.stopRequested) {
+            return; // A cancelled lookup must not send SERVFAIL into the retiring tunnel.
+        }
+        dnsResponse = DnsServerFailure(task.query, task.question);
         g_state.lastError = responseError;
         LogError("==/vpn_native/dns_error/ domain=%{public}s err=%{public}s", task.question.name.c_str(),
             responseError.c_str());
@@ -1617,6 +1643,10 @@ std::vector<uint8_t> ForwardDnsQueryTcpOne(const uint8_t *query, size_t len, con
         sentOff += static_cast<size_t>(n);
     }
 
+    if (port != 53 && upstreamDnsIp == "127.0.0.1" && !WaitForEmbeddedDns(sock, error)) {
+        close(sock);
+        return response;
+    }
     uint8_t lenBuf[2];
     size_t got = 0;
     while (got < 2) {
@@ -1652,25 +1682,33 @@ std::vector<uint8_t> ForwardDnsQueryTcpOne(const uint8_t *query, size_t len, con
     return response;
 }
 
-// Resolve over TCP, failing over to each upstream in order until one answers.
-std::vector<uint8_t> ForwardDnsQueryTcp(const uint8_t *query, size_t len, const std::vector<std::string> &upstreams,
-    uint16_t port, std::string &error)
+// UDP and TCP use the same priority order and response checks. A zero DNS ID is valid.
+std::vector<uint8_t> ForwardDnsQuery(const uint8_t *query, size_t len, const std::vector<std::string> &upstreams,
+    uint16_t port, bool tcp, std::string &error)
 {
     if (upstreams.empty()) {
         error = "no upstream DNS configured";
         return {};
     }
-    std::vector<uint8_t> response;
-    for (const std::string &upstream : upstreams) {
-        std::string attemptError;
-        response = ForwardDnsQueryTcpOne(query, len, upstream, port, attemptError);
-        if (!response.empty()) {
-            error.clear();
-            return response;
+    const auto forward = tcp ? ForwardDnsQueryTcpOne : ForwardDnsQueryOne;
+    for (size_t i = 0; i < upstreams.size(); ++i) {
+        auto response = forward(query, len, upstreams[i], port, error);
+        if (response.empty()) {
+            continue;
         }
-        error = attemptError;
+        if (response.size() < 12 || !(response[2] & 0x80) || len < 2 || Load16(response.data()) != Load16(query)) {
+            error = "invalid upstream DNS response header";
+            continue;
+        }
+        // Retry SERVFAIL. Keep NXDOMAIN, explicit refusals and truncated replies
+        // so the client can handle policy decisions and TCP retries itself.
+        if ((response[3] & 0x0f) == 2 && !(response[2] & 0x02) && i + 1 < upstreams.size()) {
+            continue;
+        }
+        error.clear();
+        return response;
     }
-    return response;
+    return {};
 }
 
 // Aliases use the existing upstream, including its timeout and fallback.
@@ -1693,8 +1731,7 @@ std::vector<uint8_t> ResolveUpstream(const std::vector<uint8_t> &query, MatchRes
         g_state.dnsCacheMisses++;
     }
     const auto &request = alias.empty() ? query : alias;
-    auto forward = tcp ? ForwardDnsQueryTcp : ForwardDnsQuery;
-    answer = forward(request.data(), request.size(), upstreams, port, error);
+    answer = ForwardDnsQuery(request.data(), request.size(), upstreams, port, tcp, error);
     if (!alias.empty() && !answer.empty()) {
         source = "rewrite";
         answer = TakeWire(ShieldFinishAlias(const_cast<uint8_t *>(query.data()), query.size(),
@@ -1721,7 +1758,7 @@ std::vector<uint8_t> ResolveUpstream(const std::vector<uint8_t> &query, MatchRes
         }
     }
     if (cache && !answer.empty()) {
-        StoreDnsResponseCache(question, answer, session, rules, match);
+        StoreDnsResponseCache(question, answer, session, rules, match, upstreams);
     }
     return answer;
 }
@@ -1787,9 +1824,14 @@ void HandleTcpDnsQuery(int tunFd, TcpConn &c, const std::vector<uint8_t> &messag
             true, !fullMode, source, responseError);
     }
     if (dnsResponse.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(g_state.mu);
+            if (g_state.stopRequested) {
+                return;
+            }
+            g_state.lastError = responseError;
+        }
         SendTcpDnsResponse(tunFd, c, DnsServerFailure(message, question));
-        std::lock_guard<std::mutex> lock(g_state.mu);
-        g_state.lastError = responseError;
         LogError("==/vpn_native/tcp_dns_error/ domain=%{public}s err=%{public}s", question.name.c_str(),
             responseError.c_str());
         return;
@@ -2192,16 +2234,15 @@ std::string StopDnsFilter()
     if (dnsUdp.joinable()) {
         dnsUdp.join();
     }
-    if (stopEventToClose >= 0) {
-        close(stopEventToClose);
-    }
     if (udpToClose >= 0) {
         close(udpToClose);
     }
 
-    // Join the forward workers before touching the TUN fd: one of them may still
-    // be writing an upstream response back to it.
+    // A forward worker may still be polling the stop event or writing to TUN.
     StopForwardPool();
+    if (stopEventToClose >= 0) {
+        close(stopEventToClose);
+    }
 
     int fdToClose = -1;
     bool wasFullMode = false;

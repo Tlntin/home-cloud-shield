@@ -1,0 +1,44 @@
+--- a/exchange.go
++++ b/exchange.go
+@@ -20,4 +20,41 @@
+ ) (resp *dns.Msg, u upstream.Upstream, err error) {
+ 	switch p.UpstreamMode {
++	case "sequential":
++		// Domain routing has already selected the eligible upstreams.  Keep
++		// their order and stop at the first valid answer, including NXDOMAIN.
++		var failures []error
++		// Leave a second of margin for the six-second VPN relay deadline.
++		deadline := time.Now().Add(5 * time.Second)
++		for i, candidate := range ups {
++			// An exchange may outlive Shutdown. Don't start another upstream
++			// on the old listener. AGH's internal proxy has no listeners.
++			if p.hasListenAddrs() && !p.isStarted() {
++				return nil, nil, errors.Error("DNS proxy stopped")
++			}
++			left := time.Until(deadline)
++			if left <= 0 {
++				return nil, nil, errors.Error("sequential DNS timeout")
++			}
++			// Stats wrappers belong to this request. Keep the configured
++			// upstream untouched for other requests and for DNS64 lookups.
++			wrapped, ok := candidate.(*upstreamWithStats)
++			if ok && len(ups) > 1 {
++				original := wrapped.upstream
++				wrapped.upstream = upstream.SequentialAttempt(original, left/time.Duration(len(ups)-i))
++				resp, _, err = p.exchange(candidate, req)
++				wrapped.upstream = original
++			} else {
++				resp, _, err = p.exchange(candidate, req)
++			}
++			if err == nil && resp != nil && resp.Rcode != dns.RcodeServerFailure {
++				return resp, candidate, nil
++			}
++			if err == nil {
++				err = fmt.Errorf("%s: empty response or SERVFAIL", candidate.Address())
++			}
++			failures = append(failures, err)
++		}
++
++		return nil, nil, fmt.Errorf("all upstreams failed: %w", errors.Join(failures...))
+ 	case UpstreamModeParallel:
+ 		return upstream.ExchangeParallel(ups, req)

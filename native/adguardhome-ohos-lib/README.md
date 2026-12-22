@@ -60,6 +60,18 @@ cp "$libdir"/ohos/embed/dns_probe.go "$libdir"/tests/dns_probe_test.go "$work/"
 (cd "$work" && go test -timeout 35s -v dns_probe.go dns_probe_test.go)
 ```
 
+### 轻量模式故障切换
+
+轻量模式按列表顺序查询普通 DNS。连接失败、超时、收到 SERVFAIL 或应答头无效时，继续尝试备用地址。NXDOMAIN 和 REFUSED 会直接返回给客户端。调整上游顺序后会清空缓存，按旧顺序发出的请求即使稍后才收到应答，也不会写入新顺序的缓存。
+
+### 完整引擎按顺序尝试
+
+选择「DNS 高级设置 → 上游模式 → 按顺序尝试」后，完整引擎使用 `upstream_mode: sequential`。每次未命中缓存时，先按分域规则选出适用的上游，再按列表顺序查询。连接失败、超时或 SERVFAIL 时尝试下一个地址。NXDOMAIN 是有效应答，会结束查询。
+
+VPN 转发层最多等待 6 秒。顺序模式在 5 秒内发起各次尝试，单次超时配置为 1 秒。有多个候选地址时，普通 DNS 和 DoT 会按剩余地址数分配剩余等待时间。DoT 建连、握手、读写和连接重试共用本次尝试的截止时间。域名引导解析和其他加密协议的重试仍可能耗时较长，网络很慢时可能无法试完所有地址。
+
+构建脚本通过 Go overlay 为固定版本的 AdGuard Home 和 dnsproxy 增加此模式。更新相关补丁后需重新构建并打包 `libadguardhome_ohos.so`。下面的 `dns_relay.py` 使用本地 UDP 和 TCP 服务检查请求顺序、故障切换、DoT 握手超时和分域应答。
+
 ### Linux 对照测试
 
 使用单独的测试工作区，按同一份构建脚本生成 Linux 共享库。在仓库根目录执行下列命令。测试工作区的输出目录也叫 `openharmony-arm64`，不能把生成的 Linux 文件装进应用。

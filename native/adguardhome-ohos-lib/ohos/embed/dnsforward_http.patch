@@ -1,0 +1,22 @@
+--- a/http.go
++++ b/http.go
+@@ -177,4 +177,6 @@
+ 		// of jsonUpstreamModeEmpty.
+ 		upstreamMode = jsonUpstreamModeEmpty
++	case "sequential":
++		upstreamMode = "sequential"
+ 	case UpstreamModeParallel:
+ 		upstreamMode = jsonUpstreamModeParallel
+@@ -265,4 +267,5 @@
+ 		jsonUpstreamModeLoadBalance,
+ 		jsonUpstreamModeParallel,
++		"sequential",
+ 		jsonUpstreamModeFastestAddr:
+ 		return nil
+@@ -560,4 +563,6 @@
+ 	case jsonUpstreamModeEmpty, jsonUpstreamModeLoadBalance:
+ 		return UpstreamModeLoadBalance
++	case "sequential":
++		return "sequential"
+ 	case jsonUpstreamModeParallel:
+ 		return UpstreamModeParallel

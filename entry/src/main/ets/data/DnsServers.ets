@@ -1,5 +1,38 @@
 export const DEFAULT_RESOLVER = '119.29.29.29';
 
+export interface ProxyPortBinding {
+  configured: number;
+  actual: number;
+}
+
+// Native restart releases our own listener only after the next config is ready.
+// Keep the address already given to clients, even if a lower port is now free.
+export async function selectProxyPort(configured: number, current: ProxyPortBinding | undefined,
+  isFree: (port: number) => Promise<boolean>, reserved: number = 0): Promise<number> {
+  if (current && current.configured === configured && current.actual !== reserved) {
+    return current.actual;
+  }
+  const start = configured !== reserved ? configured : (configured < 65535 ? configured + 1 : 65534);
+  for (let port = start; port <= 65535 && port < start + 20; port++) {
+    if (port !== reserved && (port === current?.actual || await isFree(port))) {
+      return port;
+    }
+  }
+  // Let the native bind report conflicts when the scan is exhausted.
+  return start;
+}
+
+export function normalizeUpstreamMode(mode: string): string {
+  return mode === 'parallel' || mode === 'fastest_addr' || mode === 'sequential' ? mode : 'load_balance';
+}
+
+// Limit each sequential attempt. The native resolver further divides the
+// remaining time between eligible plain and DoT servers for longer lists.
+export function upstreamModeYaml(mode: string): string {
+  const strategy = normalizeUpstreamMode(mode);
+  return `  upstream_mode: "${strategy}"` + (strategy === 'sequential' ? '\n  upstream_timeout: 1s' : '');
+}
+
 export interface DnsServer {
   value: string;
   name: string;
@@ -9,12 +42,12 @@ export interface DnsServer {
   position: number;
 }
 
-interface Preset {
+export interface ResolverName {
   value: string;
   name: string;
 }
 
-const PRESETS: Preset[] = [
+const PRESETS: ResolverName[] = [
   { value: DEFAULT_RESOLVER, name: 'DNSPod' },
   { value: '223.5.5.5', name: 'AliDNS' },
   { value: '180.76.76.76', name: 'Baidu' },
@@ -159,18 +192,45 @@ function protocol(value: string): string {
   }
 }
 
-// The serialized upstream string stays the source of truth for both engines.
-// Only disabled custom addresses need separate storage.
-export function dnsCards(raw: string, saved: string[], full: boolean, displayOrder: string[] = []): DnsServer[] {
+export function isPreset(value: string): boolean {
+  return PRESETS.some((item: ResolverName) => item.value === value);
+}
+
+// Do not export old names for addresses that have since been removed by sync.
+export function resolverLibraryNames(raw: string, saved: string[], names: ResolverName[]): ResolverName[] {
+  const known = new Set<string>(resolverList(raw).concat(saved));
+  const result: ResolverName[] = [];
+  for (const entry of names) {
+    if (typeof entry?.value === 'string' && typeof entry.name === 'string' && entry.name.trim() &&
+      !isPreset(entry.value) && known.delete(entry.value)) {
+      result.push({ value: entry.value, name: entry.name.trim().slice(0, 40) });
+    }
+  }
+  return result;
+}
+
+// Names are UI metadata. Never put them in the address list sent to either engine.
+export function setResolverName(names: ResolverName[], value: string, input: string): ResolverName[] {
+  const next = names.filter((item: ResolverName) => item.value !== value);
+  const name = input.trim();
+  if (name && !isPreset(value)) {
+    next.push({ value, name });
+  }
+  return next;
+}
+
+export function dnsCards(raw: string, saved: string[], full: boolean, displayOrder: string[] = [],
+  names: ResolverName[] = []): DnsServer[] {
   const selected = resolverList(raw);
   const active = selectedResolvers(raw, full);
-  const values = new Set<string>(active.concat(PRESETS.map((item: Preset) => item.value), selected, saved));
+  const values = new Set<string>(active.concat(PRESETS.map((item: ResolverName) => item.value), selected, saved));
   // Keep the tapped cards in place during multi-select. Removed entries
   // cannot reappear from an earlier view of the list.
   const pinned = displayOrder.filter((value: string) => values.delete(value));
   return pinned.concat(Array.from(values)).map((value: string): DnsServer => {
-    const preset = PRESETS.find((item: Preset) => item.value === value);
-    return { value, name: preset?.name ?? '', protocol: protocol(value), custom: !preset,
+    const preset = PRESETS.find((item: ResolverName) => item.value === value);
+    const name = preset?.name ?? names.find((item: ResolverName) => item.value === value)?.name ?? '';
+    return { value, name, protocol: protocol(value), custom: !preset,
       advanced: !plainResolver(value), position: active.indexOf(value) + 1 };
   });
 }

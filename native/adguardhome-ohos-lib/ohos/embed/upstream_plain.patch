@@ -1,0 +1,37 @@
+--- a/plain.go
++++ b/plain.go
+@@ -46,5 +46,26 @@
+ 
+ 	// timeout is the timeout for DNS requests.
+-	timeout time.Duration
++	timeout       time.Duration
++	singleAttempt bool
++}
++
++// SequentialAttempt limits plain DNS and DoT to their share of a failover query.
++// The copy shares the dialer, never the per-query timeout or retry policy.
++func SequentialAttempt(u Upstream, budget time.Duration) Upstream {
++	if dot, ok := u.(*dnsOverTLS); ok {
++		return &sequentialDoT{dnsOverTLS: dot, budget: min(budget, time.Second)}
++	}
++	plain, ok := u.(*plainDNS)
++	if !ok {
++		return u
++	}
++
++	attempt := *plain
++	attempt.singleAttempt = true
++	if attempt.timeout <= 0 || attempt.timeout > budget {
++		attempt.timeout = budget
++	}
++
++	return &attempt
+ }
+ 
+@@ -111,5 +132,5 @@
+ 
+ 	resp, _, err = client.ExchangeWithConn(req, conn)
+-	if isExpectedConnErr(err) {
++	if !p.singleAttempt && isExpectedConnErr(err) {
+ 		conn.Conn, err = dial(ctx, network, "")
+ 		if err != nil {

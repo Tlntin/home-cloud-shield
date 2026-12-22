@@ -81,14 +81,29 @@ trap cleanup_injected EXIT
 
 # Apply the app's rule order and short DNS log batches without editing the
 # pinned submodule. A context mismatch must fail the build.
-for file in filtering/filtering querylog/qlog querylog/querylogfile stats/stats dnsforward/dnsforward dnsforward/stats; do
+for file in filtering/filtering querylog/qlog querylog/querylogfile stats/stats dnsforward/dnsforward dnsforward/stats dnsforward/upstreams dnsforward/http; do
   name="${file##*/}"
   if [[ "$file" == dnsforward/stats ]]; then name=dnsforward_stats; fi
+  if [[ "$file" == dnsforward/http ]]; then name=dnsforward_http; fi
   tr -d '\r' < "$AGH_DIR/internal/$file.go" > "$overlay/$name.orig"
+  tr -d '\r' < "$EMBED_DIR/$name.patch" | patch -s -F0 -o "$overlay/$name.go" "$overlay/$name.orig"
+done
+# Patch only this build's view of the pinned dependency. Keep the Go module
+# cache intact and preserve dnsproxy's domain routing and per-upstream stats.
+dnsproxy_dir=$(cd "$AGH_DIR" && go list -find -f '{{.Module.Dir}}' github.com/AdguardTeam/dnsproxy/proxy)
+for file in proxy/config proxy/exchange upstream/plain upstream/dot; do
+  name="${file/\//_}"
+  tr -d '\r' < "$dnsproxy_dir/$file.go" > "$overlay/$name.orig"
   tr -d '\r' < "$EMBED_DIR/$name.patch" | patch -s -F0 -o "$overlay/$name.go" "$overlay/$name.orig"
 done
 cat > "$overlay/overlay.json" <<EOF
 {"Replace":{
+  "$dnsproxy_dir/proxy/config.go":"$overlay/proxy_config.go",
+  "$dnsproxy_dir/proxy/exchange.go":"$overlay/proxy_exchange.go",
+  "$dnsproxy_dir/upstream/plain.go":"$overlay/upstream_plain.go",
+  "$dnsproxy_dir/upstream/dot.go":"$overlay/upstream_dot.go",
+  "internal/dnsforward/upstreams.go":"$overlay/upstreams.go",
+  "internal/dnsforward/http.go":"$overlay/dnsforward_http.go",
   "dns_probe.go":"$EMBED_DIR/dns_probe.go",
   "image_filter.go":"$EMBED_DIR/image_filter.go",
   "https_paths.go":"$EMBED_DIR/https_paths.go",

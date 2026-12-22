@@ -16,9 +16,13 @@ To import a device list, run `hdc shell bm dump -a -l` on your computer. Save th
 
 ## Choose DNS servers
 
-Open **Me → Protection settings → DNS resolution**, select servers, and run the latency test. Each server gets three queries for `example.com`. The app shows the median latency, skips domain-specific routes, and tests the default server if none are selected.
+Open **Me → Protection settings → DNS resolution**. When adding one custom server, you can give it a name. Tap the edit icon on its card to rename it. The new name appears immediately after you save, without restarting filtering. Clear the name to restore **Custom**.
 
-Choose **Sort by latency** to save the new order. Optional retesting on network changes runs while this screen is open. Lite accepts IP addresses. Full also supports DoH and DoT.
+Select servers and tap **Test latency**. Each server gets three queries for `example.com`. The app shows the median latency, skips domain-specific routes, and tests the default server if none are selected.
+
+Tap **Sort by latency** to save the order manually, or enable **Automatically sort after testing**. Servers that fail the test move to the end. If all tests fail, the order stays the same. **Retest on network change here** is a separate option that works only while this screen is open.
+
+Lite tries IP addresses in numbered order. Full also supports DoH and DoT. To use priority failover in Full, choose **Advanced DNS → Upstream mode → In order**. A timeout or `SERVFAIL` triggers the next server. An `NXDOMAIN` reply means the domain does not exist and ends the lookup.
 
 ## Rules and subscriptions
 

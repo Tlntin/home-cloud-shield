@@ -1,4 +1,4 @@
-import { DEFAULT_RESOLVER, effectiveResolvers, plainResolver } from '../data/DnsServers';
+import { DEFAULT_RESOLVER, effectiveResolvers, normalizeUpstreamMode, plainResolver, upstreamModeYaml } from '../data/DnsServers';
 import { Want, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { process, util } from '@kit.ArkTS';
@@ -1625,8 +1625,8 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     hilog.info(DOMAIN, TAG,
       '==/vpn_ext/agh_config_written/ upstreams=%{public}d rules=%{public}d filters=%{public}d rewrites=%{public}d blocking=%{public}s upstream_mode=%{public}s',
       upstreams.length, rules.length, filterCount, rewriteCount, this.normalizeBlockingMode(adv.blockingMode),
-      this.normalizeUpstreamMode(adv.upstreamMode));
-    this.appendDebugLog(`==/vpn_ext/agh_config_written/ upstreams=${upstreams.length} rules=${rules.length} filters=${filterCount} rewrites=${rewriteCount} blocking=${this.normalizeBlockingMode(adv.blockingMode)} upstream_mode=${this.normalizeUpstreamMode(adv.upstreamMode)} dnssec=${adv.enableDnssec} cache=${adv.cacheEnabled} ratelimit=${Math.max(0, Math.floor(adv.ratelimit))}`);
+      normalizeUpstreamMode(adv.upstreamMode));
+    this.appendDebugLog(`==/vpn_ext/agh_config_written/ upstreams=${upstreams.length} rules=${rules.length} filters=${filterCount} rewrites=${rewriteCount} blocking=${this.normalizeBlockingMode(adv.blockingMode)} upstream_mode=${normalizeUpstreamMode(adv.upstreamMode)} dnssec=${adv.enableDnssec} cache=${adv.cacheEnabled} ratelimit=${Math.max(0, Math.floor(adv.ratelimit))}`);
   }
 
   private yamlQuote(value: string): string {
@@ -1654,7 +1654,6 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     // 0 (unlimited): the C++ relay funnels every query through the single
     // 127.0.0.1 source, so AdGuardHome's per-client rate limit would otherwise
     // throttle the whole device.
-    const upstreamMode: string = this.normalizeUpstreamMode(adv.upstreamMode);
     const cacheSize: number = adv.cacheEnabled ? Math.max(0, Math.floor(adv.cacheSizeMb)) * 1024 * 1024 : 0;
     const cacheOptimistic: boolean = adv.cacheEnabled && adv.cacheOptimistic;
     const ratelimit: number = Math.max(0, Math.floor(adv.ratelimit));
@@ -1706,7 +1705,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       upstreamLines,
       '  bootstrap_dns:',
       bootstrapLines,
-      `  upstream_mode: ${this.yamlQuote(upstreamMode)}`,
+      upstreamModeYaml(adv.upstreamMode),
       `  enable_dnssec: ${adv.enableDnssec ? 'true' : 'false'}`,
       `  cache_size: ${cacheSize}`,
       `  cache_optimistic: ${cacheOptimistic ? 'true' : 'false'}`,
@@ -1729,13 +1728,6 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       '',
     ];
     return lines.join('\n');
-  }
-
-  private normalizeUpstreamMode(mode: string): string {
-    if (mode === 'parallel' || mode === 'fastest_addr' || mode === 'load_balance') {
-      return mode;
-    }
-    return 'load_balance';
   }
 
   private normalizeBlockingMode(mode: string): string {

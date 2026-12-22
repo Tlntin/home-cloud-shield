@@ -1,0 +1,8 @@
+--- a/config.go
++++ b/config.go
+@@ -295,4 +295,5 @@
+ 	case
+ 		"",
++		"sequential",
+ 		UpstreamModeFastestAddr,
+ 		UpstreamModeLoadBalance,
