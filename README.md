@@ -1,6 +1,6 @@
 # <img src="./images/app_logo.png" alt="" width="40" align="center" /> 栖云盾
 
-[English](./README-en.md) · [下载安装](#安装方式) · [v0.2.8 邀请测试更新日志](./docs/CHANGELOG-0.2.8.md) · [隐私政策](./entry/src/main/resources/rawfile/privacy-zhHans.md) · [作者的其他应用](#作者的其他应用)
+[English](./README-en.md) · [下载安装](#安装方式) · [v0.2.8 更新日志](./docs/CHANGELOG-0.2.8.md) · [隐私政策](./entry/src/main/resources/rawfile/privacy-zhHans.md) · [作者的其他应用](#作者的其他应用)
 
 栖云盾是一款鸿蒙上的**网络调试与 DNS 过滤工具**。你可以查看本机的网络请求，排查连接问题，按自己选择的规则放行或拦截域名。
 
@@ -15,7 +15,7 @@
 ### 安装方式
 
 1. **AppTest 安装（推荐）**　[仅限中国大陆分发](https://developer.huawei.com/consumer/cn/doc/App/agc-help-invite-test-overview-0000002287701773/)。先从应用市场安装 AppTest，再用鸿蒙设备打开[邀请链接](https://appgallery.huawei.com/apptest/AVjb9ObxjuW)，按提示加入测试并安装栖云盾。新版审核期间可能只显示旧版。
-2. **侧载 HAP**　从 [GitHub Releases](https://github.com/Tlntin/home-cloud-shield/releases) 下载。v0.2.7 的 ARM64 安装包要求 HarmonyOS 6.1.0（API 23）或更高版本，**安装前需自行签名**。[小白调试助手图文指南（PDF）](https://github.com/Zitann/HarmonyOS-Haps/raw/refs/heads/main/assets/guide.pdf) · [视频教程](https://www.bilibili.com/video/BV1hkZ7YnEMd/)
+2. **侧载 HAP**　从 [GitHub Releases](https://github.com/Tlntin/home-cloud-shield/releases) 下载。v0.2.8 的 ARM64 安装包要求 HarmonyOS 6.1.0（API 23）或更高版本，**安装前需自行签名**。[小白调试助手图文指南（PDF）](https://github.com/Zitann/HarmonyOS-Haps/raw/refs/heads/main/assets/guide.pdf) · [视频教程](https://www.bilibili.com/video/BV1hkZ7YnEMd/)
 
    <details>
    <summary><strong>展开侧载步骤（HAP 签名与安装）</strong></summary>

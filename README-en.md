@@ -1,6 +1,6 @@
 # <img src="./images/app_logo.png" alt="" width="40" align="center" /> Qiyun Shield
 
-[简体中文](./README.md) · [Install](#installation-options) · [v0.2.8 invitation test notes](./docs/CHANGELOG-0.2.8.md) · [Privacy policy](./entry/src/main/resources/rawfile/privacy-en.md) · [More apps](#more-apps-by-the-author)
+[简体中文](./README.md) · [Install](#installation-options) · [v0.2.8 release notes](./docs/CHANGELOG-0.2.8.md) · [Privacy policy](./entry/src/main/resources/rawfile/privacy-en.md) · [More apps](#more-apps-by-the-author)
 
 Qiyun Shield is a **network diagnostics and DNS filtering tool for HarmonyOS**. Inspect requests from your device, troubleshoot connectivity, and allow or block domains using rules you choose.
 
@@ -15,7 +15,7 @@ Qiyun Shield is a **network diagnostics and DNS filtering tool for HarmonyOS**. 
 ### Installation options
 
 1. **AppTest (recommended)** — [Distribution is limited to mainland China](https://developer.huawei.com/consumer/cn/doc/App/agc-help-invite-test-overview-0000002287701773/). Install AppTest from AppGallery, then open the [invitation](https://appgallery.huawei.com/apptest/AVjb9ObxjuW) on your HarmonyOS device to join the test and install Qiyun Shield. You may see only the previous version while an update is under review.
-2. **Sideload a HAP** — Download from [GitHub Releases](https://github.com/Tlntin/home-cloud-shield/releases). The v0.2.7 ARM64 package requires HarmonyOS 6.1.0 (API 23) or later. **Sign the HAP before installing it.** Auto-Installer tutorials in Chinese · [PDF guide](https://github.com/Zitann/HarmonyOS-Haps/raw/refs/heads/main/assets/guide.pdf) · [Video](https://www.bilibili.com/video/BV1hkZ7YnEMd/)
+2. **Sideload a HAP** — Download from [GitHub Releases](https://github.com/Tlntin/home-cloud-shield/releases). The v0.2.8 ARM64 package requires HarmonyOS 6.1.0 (API 23) or later. **Sign the HAP before installing it.** Auto-Installer tutorials in Chinese · [PDF guide](https://github.com/Zitann/HarmonyOS-Haps/raw/refs/heads/main/assets/guide.pdf) · [Video](https://www.bilibili.com/video/BV1hkZ7YnEMd/)
 
    <details>
    <summary><strong>Show sideloading guide (sign and install a HAP)</strong></summary>
