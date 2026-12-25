@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@ohos/hypium';
-import { networkForVpnCreation, ownsVpnStatus, recoverableVpnFailure, shouldRecheckNetwork, UnderlyingNetwork, vpnHealth, VpnHeartbeat,
-  vpnStoppedSince } from '../main/ets/data/VpnHealth';
+import { DnsRecovery, networkForVpnCreation, ownsVpnStatus, recoverableVpnFailure,
+  UnderlyingNetwork, vpnHealth, VpnHeartbeat, vpnStoppedSince } from '../main/ets/data/VpnHealth';
 
 function heartbeat(phase: string, reason: string = ''): VpnHeartbeat {
   return { phase: phase, running: phase === 'running', updatedAt: new Date().toISOString(),
@@ -28,17 +28,64 @@ export default function vpnHealthTest() {
       expect(networkForVpnCreation(fresh, previous).dns[0]).assertEqual(fresh.dns[0]);
     });
 
-    it('rechecks missing DNS once without polling offline or retrying stable routes', 0, () => {
-      expect(shouldRecheckNetwork('propertiesChange', false, 0)).assertTrue();
-      expect(shouldRecheckNetwork('netLost', false, 0)).assertTrue();
-      expect(shouldRecheckNetwork('retry', false, 0)).assertFalse();
-      expect(shouldRecheckNetwork('netAvailable', false, 1)).assertFalse();
+    it('spaces missing DNS checks out over one minute and stops', 0, () => {
+      const recovery = new DnsRecovery();
+      const offline: UnderlyingNetwork = { netId: 0, dns: [], ipv4Only: false };
+      let elapsed = recovery.onChange(10000);
+      expect(elapsed).assertEqual(1500);
+      for (const deadline of [3000, 6000, 12000, 20000, 30000, 45000, 60000]) {
+        elapsed += recovery.afterRead(10000 + elapsed, offline);
+        expect(elapsed).assertEqual(deadline);
+      }
+      expect(recovery.afterRead(10000 + elapsed, offline)).assertEqual(-1);
     });
 
-    it('verifies a rebuilt tunnel once even when the first snapshot had DNS', 0, () => {
-      expect(shouldRecheckNetwork('netAvailable', true, 2)).assertTrue();
-      expect(shouldRecheckNetwork('retry', true, 2)).assertFalse();
-      expect(shouldRecheckNetwork('retry', true, 0)).assertFalse();
+    it('skips deadlines missed during slow network reads or suspension', 0, () => {
+      const recovery = new DnsRecovery();
+      const missing: UnderlyingNetwork = { netId: 2, dns: [], ipv4Only: false };
+      recovery.onChange(0);
+      expect(recovery.afterRead(1800, missing)).assertEqual(1200);
+      expect(recovery.afterRead(10100, missing)).assertEqual(1900);
+      expect(recovery.afterRead(59999, missing)).assertEqual(1);
+      expect(recovery.afterRead(81000, missing)).assertEqual(-1);
+    });
+
+    it('wakes on DNS even after expiry without resetting the window on empty updates', 0, () => {
+      const recovery = new DnsRecovery();
+      const missing: UnderlyingNetwork = { netId: 2, dns: [], ipv4Only: false };
+      const wifi: UnderlyingNetwork = { netId: 2, dns: ['192.168.0.1'], ipv4Only: false };
+      recovery.onChange(0);
+      expect(recovery.afterRead(30000, missing)).assertEqual(15000);
+      expect(recovery.onChange(32000, 2, true)).assertEqual(0);
+      expect(recovery.afterRead(32100, missing)).assertEqual(12900);
+      expect(recovery.afterRead(60000, missing)).assertEqual(-1);
+      expect(recovery.onChange(61000, 2, false)).assertEqual(-1);
+      expect(recovery.onChange(65000, 2, true)).assertEqual(0);
+      expect(recovery.afterRead(65100, wifi)).assertEqual(-1);
+      expect(recovery.missing).assertFalse();
+    });
+
+    it('gives a different network its own retry window', 0, () => {
+      const recovery = new DnsRecovery();
+      const prior: UnderlyingNetwork = { netId: 2, dns: [], ipv4Only: false };
+      const next: UnderlyingNetwork = { netId: 3, dns: [], ipv4Only: true };
+      recovery.onChange(0);
+      recovery.afterRead(45000, prior);
+      expect(recovery.onChange(56000, 3, false)).assertEqual(1500);
+      expect(recovery.afterRead(57500, next)).assertEqual(1500);
+    });
+
+    it('handles late availability after an offline timeout', 0, () => {
+      const recovery = new DnsRecovery();
+      const offline: UnderlyingNetwork = { netId: 0, dns: [], ipv4Only: false };
+      const next: UnderlyingNetwork = { netId: 3, dns: [], ipv4Only: true };
+      recovery.onChange(0);
+      expect(recovery.afterRead(60000, offline)).assertEqual(-1);
+      expect(recovery.onChange(61000, 3, true)).assertEqual(0);
+      expect(recovery.afterRead(62500, next)).assertEqual(1500);
+      expect(recovery.onChange(64000, 3, false)).assertEqual(-1);
+      expect(recovery.onChange(64200, 3, true)).assertEqual(0);
+      expect(recovery.afterRead(64300, next)).assertEqual(2700);
     });
 
     it('only a stop after the request supersedes a late start grant', 0, () => {

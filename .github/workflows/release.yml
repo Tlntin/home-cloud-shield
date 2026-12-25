@@ -36,6 +36,11 @@ jobs:
             echo "::error::Changelog file $NOTES not found"
             exit 1
           fi
+          # A rebuilt version may already have a release or a draft with assets.
+          if gh release view "$GITHUB_REF_NAME" --json tagName --jq .tagName | grep -Fxq "$GITHUB_REF_NAME"; then
+            echo "Keeping the existing release for $GITHUB_REF_NAME."
+            exit 0
+          fi
           INVITE_URL="https://appgallery.huawei.com/apptest/AVjb9ObxjuW"
           if ! grep -Fq "$INVITE_URL" "$NOTES"; then
             printf '\n\n[加入新版邀请测试 / Join the invitation test via AppTest](%s)\n' "$INVITE_URL" >> "$NOTES"

@@ -23,10 +23,45 @@ export function networkForVpnCreation(current: UnderlyingNetwork, observed?: Und
   return current;
 }
 
-// The uplink can change again during destroy/create. Verify the applied
-// routes once, without polling after a retry or a stable snapshot.
-export function shouldRecheckNetwork(reason: string, rebuilt: boolean, dnsCount: number): boolean {
-  return reason !== 'retry' && (rebuilt || dnsCount === 0);
+// Deadlines from the handover, not delays from the previous read. A slow
+// system call or a suspended timer must not trigger a burst of catch-up reads.
+export const NETWORK_SETTLE_MS = 1500;
+const DNS_RETRY_AT_MS: number[] = [3000, 6000, 12000, 20000, 30000, 45000, 60000];
+
+export class DnsRecovery {
+  private startedMs: number = -1;
+  // Keep the network ID after expiry so repeated empty notifications cannot
+  // start another minute of polling. A later DNS notification still wakes us.
+  private missingNetId: number = -1;
+
+  get missing(): boolean {
+    return this.missingNetId >= 0;
+  }
+
+  onChange(now: number, propertyNetId: number = -1, wake: boolean = false): number {
+    const propertiesWhileWaiting = propertyNetId >= 0 && this.missing;
+    if (propertiesWhileWaiting && this.missingNetId === propertyNetId) {
+      return wake ? 0 : -1;
+    }
+    this.startedMs = now;
+    this.missingNetId = -1;
+    return propertiesWhileWaiting && wake ? 0 : NETWORK_SETTLE_MS;
+  }
+
+  afterRead(now: number, network: UnderlyingNetwork): number {
+    if (network.dns.length > 0) {
+      this.missingNetId = -1;
+      return -1;
+    }
+    this.missingNetId = network.netId;
+    const elapsedMs = now - this.startedMs;
+    for (const due of DNS_RETRY_AT_MS) {
+      if (due > elapsedMs) {
+        return due - elapsedMs;
+      }
+    }
+    return -1;
+  }
 }
 
 export interface VpnHeartbeat {

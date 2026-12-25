@@ -1,6 +1,6 @@
 import { DEFAULT_RESOLVER, effectiveResolvers, normalizeUpstreamMode, plainResolver, upstreamModeYaml } from '../data/DnsServers';
 import { Want, wantAgent, WantAgent } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
 import { process, util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
@@ -10,7 +10,7 @@ import { APP_TUNNEL_LOG_FILE, appSplitDnsAllowlistRules, AppSplitFile, httpsSyst
   parseAppSplitDnsAllowlist } from '../data/AppSplit';
 import { aghSubscriptionId, seedAghSubscriptionCache } from '../data/SubscriptionCache';
 import { debugVersion } from '../data/DebugVersion';
-import { networkForVpnCreation, ownsVpnStatus, shouldRecheckNetwork, UnderlyingNetwork } from '../data/VpnHealth';
+import { DnsRecovery, NETWORK_SETTLE_MS, networkForVpnCreation, ownsVpnStatus, UnderlyingNetwork } from '../data/VpnHealth';
 import { clearLogFile, DEFAULT_LOG_MAX_SIZE_MB, DEFAULT_LOG_RETENTION_DAYS, LOG_MAINTENANCE_INTERVAL_MS,
   maintainLogFiles } from '../data/LogRetention';
 import vpnclientbridge from 'libvpnclientbridge.so';
@@ -89,10 +89,6 @@ const UPSTREAM_AUTO_MARKER = '__AUTO__';
 // tun (see PUBLIC_DNS_RESOLVERS / dnsCaptureRouteIps).
 const IPV4_HOST_PREFIX_LENGTH = 32;
 const IPV6_HOST_PREFIX_LENGTH = 128;
-// Debounce window for network-change events. A single Wi-Fi (dis)connect fires
-// several callbacks (netAvailable + properties + capabilities) in a burst; we
-// wait for it to settle, then re-evaluate the capture routes once.
-const NET_CHANGE_DEBOUNCE_MS = 1500;
 // Well-known public DNS resolvers. This is a DNS-only split-tunnel VPN: only the
 // tun subnet is routed, and we merely advertise 10.8.0.1 as the resolver. But on
 // Wi-Fi the system and many apps send DNS straight to the network's DHCP resolver
@@ -336,6 +332,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private netConn?: connection.NetConnection;
   private netListenerActive: boolean = false;
   private netChangeDebounceTimer: number = -1;
+  private networkEpoch: number = 0;
+  private dnsRecovery: DnsRecovery = new DnsRecovery();
+  private appliedNetwork?: UnderlyingNetwork;
   private lastDnsCaptureSignature: string = '';
   private reconfiguring: boolean = false;
   private pendingNetworkReason: string = '';
@@ -747,6 +746,20 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
     return out;
   }
 
+  // DNS address families alone do not indicate IPv6 availability.
+  private isIpv4OnlyNetwork(props: connection.ConnectionProperties): boolean {
+    const addresses: connection.LinkAddress[] = props.linkAddresses ?? [];
+    const routes: connection.RouteInfo[] = props.routes ?? [];
+    const hasV4 = addresses.some((link: connection.LinkAddress) => link.address.address.includes('.'));
+    const hasV6 = addresses.some((link: connection.LinkAddress) => {
+      const ip = link.address.address.toLowerCase();
+      return ip.includes(':') && !/^fe[89ab][0-9a-f]:/.test(ip) && ip !== '::' && ip !== '::1';
+    });
+    const defaultV6 = routes.some((route: connection.RouteInfo) =>
+      route.destination.prefixLength === 0 && route.destination.address.address.includes(':'));
+    return hasV4 && !hasV6 && !defaultV6;
+  }
+
   // Read the DNS servers of the current default (physical) network. Called just
   // before create(), while the underlying network is still the default, so on
   // Wi-Fi this returns the DHCP-pushed resolver(s) (e.g. the gateway). Best
@@ -761,18 +774,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       }
       const props: connection.ConnectionProperties = await connection.getConnectionProperties(netHandle);
       result.netId = netHandle.netId;
-      // An IPv4 DNS server can serve IPv6 clients. Check actual addresses
-      // and routes instead. Missing link data must not disable IPv6.
-      const addresses: connection.LinkAddress[] = props.linkAddresses ?? [];
-      const routes: connection.RouteInfo[] = props.routes ?? [];
-      const hasV4 = addresses.some((link: connection.LinkAddress) => link.address.address.includes('.'));
-      const hasV6 = addresses.some((link: connection.LinkAddress) => {
-        const ip = link.address.address.toLowerCase();
-        return ip.includes(':') && !/^fe[89ab][0-9a-f]:/.test(ip) && ip !== '::' && ip !== '::1';
-      });
-      const defaultV6 = routes.some((route: connection.RouteInfo) =>
-        route.destination.prefixLength === 0 && route.destination.address.address.includes(':'));
-      result.ipv4Only = hasV4 && !hasV6 && !defaultV6;
+      result.ipv4Only = this.isIpv4OnlyNetwork(props);
       const servers: connection.NetAddress[] = props.dnses ?? [];
       servers.forEach((s: connection.NetAddress) => {
         const ip: string = (s.address ?? '').trim();
@@ -867,6 +869,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       const previousUpstream = this.upstreamDnsIp;
       this.tunnelIpv4Only = tunnelRules !== undefined && network.ipv4Only;
       const dnsCaptureIps: string[] = this.dnsCaptureRouteIps(underlyingDns);
+      this.appliedNetwork = network;
       this.lastDnsCaptureSignature = this.networkSignature(network);
       this.appendDebugLog(`==/vpn_ext/dns_capture_routes/ underlying=[${underlyingDns.join(',')}] captured=${dnsCaptureIps.length}`);
       this.appendDebugLog(`==/vpn_ext/ipv6_policy/ net=${network.netId} ipv4_only=${this.tunnelIpv4Only} block_aaaa=${this.blockAaaa || this.tunnelIpv4Only} block_connections=${this.blockIpv6Connections}`);
@@ -1078,8 +1081,8 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.netConn.on('netAvailable', (_data: connection.NetHandle) => {
         this.scheduleNetworkReconfigure('netAvailable');
       });
-      this.netConn.on('netConnectionPropertiesChange', (_data: connection.NetConnectionPropertyInfo) => {
-        this.scheduleNetworkReconfigure('propertiesChange');
+      this.netConn.on('netConnectionPropertiesChange', (data: connection.NetConnectionPropertyInfo) => {
+        this.scheduleNetworkReconfigure('propertiesChange', data);
       });
       this.netConn.on('netLost', (_data: connection.NetHandle) => {
         this.scheduleNetworkReconfigure('netLost');
@@ -1111,18 +1114,36 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.netConn = undefined;
     }
     this.netListenerActive = false;
+    this.networkEpoch++;
     this.pendingNetworkReason = '';
   }
 
-  // Coalesce a burst of network callbacks into a single delayed re-evaluation.
-  private scheduleNetworkReconfigure(reason: string): void {
+  // A DNS notification can wake a pending check early. Always read the
+  // default network again instead of installing addresses from the callback.
+  private scheduleNetworkReconfigure(reason: string, props?: connection.NetConnectionPropertyInfo): void {
     if (this.closing) {
       return;
     }
+    const wake = props !== undefined && ((props.connectionProperties.dnses?.length ?? 0) > 0 ||
+      (this.appTunnelRules !== undefined && this.isIpv4OnlyNetwork(props.connectionProperties) !== this.tunnelIpv4Only));
+    const delay = this.dnsRecovery.onChange(systemDateTime.getUptime(systemDateTime.TimeType.STARTUP),
+      props?.netHandle.netId ?? -1, wake);
+    if (delay < 0) {
+      return;
+    }
+    this.networkEpoch++;
+    this.pendingNetworkReason = '';
+    this.armNetworkCheck(reason, delay);
+  }
+
+  private armNetworkCheck(reason: string, delay: number): void {
     if (this.netChangeDebounceTimer >= 0) {
       clearTimeout(this.netChangeDebounceTimer);
     }
-    this.netChangeDebounceTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (this.closing || this.netChangeDebounceTimer !== timer) {
+        return;
+      }
       this.netChangeDebounceTimer = -1;
       this.onNetworkChanged(reason).catch((err: BusinessError) => {
         this.appendDebugLog(`==/vpn_ext/net_reconfigure_error/ ${this.errorMessage(err)}`);
@@ -1130,7 +1151,34 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
           this.writeStatus('error', false, this.errorMessage(err));
         }
       });
-    }, NET_CHANGE_DEBOUNCE_MS);
+    }, delay);
+    this.netChangeDebounceTimer = timer;
+  }
+
+  private finishNetworkCheck(reason: string, network: UnderlyingNetwork, rebuilt: boolean): void {
+    const wasMissing = this.dnsRecovery.missing;
+    if (this.netChangeDebounceTimer >= 0) {
+      // A split-app edit can finish while a delayed DNS read is still queued.
+      // Leave a fresh network event alone, cancel only a resolved DNS wait.
+      if (!wasMissing || network.dns.length === 0) {
+        return;
+      }
+      clearTimeout(this.netChangeDebounceTimer);
+      this.netChangeDebounceTimer = -1;
+    }
+    const now = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+    if (reason === 'appSplit' && !wasMissing) {
+      this.dnsRecovery.onChange(now);
+    }
+    const delay = this.dnsRecovery.afterRead(now, network);
+    if (delay >= 0) {
+      this.armNetworkCheck('retry', delay);
+      this.appendDebugLog(`==/vpn_ext/dns_retry/ net=${network.netId} delay_ms=${delay}`);
+    } else if (this.dnsRecovery.missing) {
+      this.appendDebugLog('==/vpn_ext/dns_retry_exhausted/');
+    } else if (rebuilt && !wasMissing && reason !== 'verify') {
+      this.armNetworkCheck('verify', NETWORK_SETTLE_MS);
+    }
   }
 
   // Re-read the underlying DNS and, if the captured resolver set changed, rebuild
@@ -1148,9 +1196,17 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         if (this.tunFd < 0) {
           break;  // VPN not active; nothing to reconfigure
         }
+        const epoch = this.networkEpoch;
         const network = await this.queryUnderlyingNetwork();
         if (this.closing) {
           break;
+        }
+        if (epoch !== this.networkEpoch) {
+          if (!this.pendingNetworkReason) {
+            break; // A newer event already has a timer.
+          }
+          reason = this.pendingNetworkReason;
+          continue;
         }
         const underlyingDns = network.dns;
         const appSplitChanged: boolean = this.appSplitDirty;
@@ -1179,8 +1235,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
           }
         }
         if (!this.pendingNetworkReason) {
-          if (this.netChangeDebounceTimer < 0 && shouldRecheckNetwork(reason, rebuilt, underlyingDns.length)) {
-            this.scheduleNetworkReconfigure('retry');
+          if (!this.closing && epoch === this.networkEpoch) {
+            // create() samples the network again during teardown.
+            this.finishNetworkCheck(reason, rebuilt && this.appliedNetwork ? this.appliedNetwork : network, rebuilt);
           }
           break;
         }
