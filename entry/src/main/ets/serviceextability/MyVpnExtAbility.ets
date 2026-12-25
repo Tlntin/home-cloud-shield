@@ -10,7 +10,7 @@ import { APP_TUNNEL_LOG_FILE, appSplitDnsAllowlistRules, AppSplitFile, httpsSyst
   parseAppSplitDnsAllowlist } from '../data/AppSplit';
 import { aghSubscriptionId, seedAghSubscriptionCache } from '../data/SubscriptionCache';
 import { debugVersion } from '../data/DebugVersion';
-import { ownsVpnStatus } from '../data/VpnHealth';
+import { networkForVpnCreation, ownsVpnStatus, shouldRecheckNetwork, UnderlyingNetwork } from '../data/VpnHealth';
 import { clearLogFile, DEFAULT_LOG_MAX_SIZE_MB, DEFAULT_LOG_RETENTION_DAYS, LOG_MAINTENANCE_INTERVAL_MS,
   maintainLogFiles } from '../data/LogRetention';
 import vpnclientbridge from 'libvpnclientbridge.so';
@@ -244,12 +244,6 @@ interface AghAdvancedConfig {
   ratelimit: number;
 }
 
-interface UnderlyingNetwork {
-  dns: string[];
-  netId: number;
-  ipv4Only: boolean;
-}
-
 interface UpstreamConfig {
   auto: boolean;
   manual: string;
@@ -344,7 +338,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   private netChangeDebounceTimer: number = -1;
   private lastDnsCaptureSignature: string = '';
   private reconfiguring: boolean = false;
-  private netRecheckPending: boolean = false;
+  private pendingNetworkReason: string = '';
 
   private isLegacyDefaultRulesText(content: string): boolean {
     return content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim() === LEGACY_DEFAULT_RULES_TEXT;
@@ -864,14 +858,9 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.writeStatus('creating', false, 'Creating VPN and preparing the local filter engine.');
       // Capture DNS sent to the underlying network's resolvers and common public
       // resolvers (not just our advertised 10.8.0.1) so filtering survives Wi-Fi.
-      let network = await this.queryUnderlyingNetwork();
+      const network = networkForVpnCreation(await this.queryUnderlyingNetwork(), observed);
       if (this.closing) {
         return;
-      }
-      // Tearing down the old VPN can briefly hide the current default network.
-      // Preserve the snapshot that triggered this rebuild until the next check.
-      if (network.netId === 0 && observed !== undefined && observed.netId !== 0) {
-        network = observed;
       }
       const underlyingDns = network.dns;
       const previousIpv4Only = this.tunnelIpv4Only;
@@ -1098,9 +1087,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.netListenerActive = true;
       this.appendDebugLog('==/vpn_ext/net_listener_registered/');
       // The uplink can change between the initial snapshot and registration.
-      if (this.appTunnelRules !== undefined) {
-        this.scheduleNetworkReconfigure('registered');
-      }
+      this.scheduleNetworkReconfigure('registered');
     } catch (err) {
       this.appendDebugLog(`==/vpn_ext/net_listener_register_exception/ ${this.errorMessage(err)}`);
     }
@@ -1124,7 +1111,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
       this.netConn = undefined;
     }
     this.netListenerActive = false;
-    this.netRecheckPending = false;
+    this.pendingNetworkReason = '';
   }
 
   // Coalesce a burst of network callbacks into a single delayed re-evaluation.
@@ -1147,17 +1134,17 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
   }
 
   // Re-read the underlying DNS and, if the captured resolver set changed, rebuild
-  // the tun. Serialized via reconfiguring/netRecheckPending so overlapping bursts
-  // don't run concurrent rebuilds but the final state is still applied.
+  // the tun. Keep the latest event's reason so a handover arriving during
+  // a retry can still get its own follow-up check.
   private async onNetworkChanged(reason: string): Promise<void> {
     if (this.reconfiguring) {
-      this.netRecheckPending = true;
+      this.pendingNetworkReason = reason;
       return;
     }
     this.reconfiguring = true;
     try {
       for (;;) {
-        this.netRecheckPending = false;
+        this.pendingNetworkReason = '';
         if (this.tunFd < 0) {
           break;  // VPN not active; nothing to reconfigure
         }
@@ -1167,12 +1154,13 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
         }
         const underlyingDns = network.dns;
         const appSplitChanged: boolean = this.appSplitDirty;
-        let verifyNetwork: boolean = true;
+        let rebuilt: boolean = false;
         this.appSplitDirty = false;
         if (appSplitChanged) {
           // Per-app lists are fixed at tun creation; rebuild regardless of DNS.
           this.appendDebugLog(`==/vpn_ext/app_split_reconfigure/ reason=${reason}`);
           await this.reapplyVpnConfig(network);
+          rebuilt = true;
         } else if (underlyingDns.length === 0 && (this.appTunnelRules === undefined || network.netId === 0)) {
           // Keep the current routes across a transient loss. Some switches
           // deliver the last callback before the new default network is ready.
@@ -1183,22 +1171,20 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
           // automatic upstream can leave the captured address set identical.
           const upstreamChanged = this.upstreamConfig.auto && this.computeEffectiveUpstream(underlyingDns) !== this.upstreamDnsIp;
           if (signature === this.lastDnsCaptureSignature && !upstreamChanged) {
-            verifyNetwork = false;
             this.appendDebugLog(`==/vpn_ext/net_change_noop/ reason=${reason} underlying=[${underlyingDns.join(',')}]`);
           } else {
             this.appendDebugLog(`==/vpn_ext/net_change_reconfigure/ reason=${reason} underlying=[${underlyingDns.join(',')}]`);
             await this.reapplyVpnConfig(network, true);
+            rebuilt = true;
           }
         }
-        // A second handover can finish while create() is pending. Recheck
-        // once after a rebuild or an empty snapshot, never poll while offline.
-        if (verifyNetwork && this.appTunnelRules !== undefined && reason !== 'retry' &&
-          this.netChangeDebounceTimer < 0 && !this.netRecheckPending) {
-          this.scheduleNetworkReconfigure('retry');
-        }
-        if (!this.netRecheckPending) {
+        if (!this.pendingNetworkReason) {
+          if (this.netChangeDebounceTimer < 0 && shouldRecheckNetwork(reason, rebuilt, underlyingDns.length)) {
+            this.scheduleNetworkReconfigure('retry');
+          }
           break;
         }
+        reason = this.pendingNetworkReason;
       }
     } finally {
       this.reconfiguring = false;

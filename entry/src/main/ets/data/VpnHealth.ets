@@ -2,6 +2,33 @@ export const VPN_BACKGROUND_CHECK_MS = 60000;
 // The extension normally writes once every 30 s when the UI is hidden.
 export const VPN_BACKGROUND_STALE_MS = 75000;
 
+export interface UnderlyingNetwork {
+  dns: string[];
+  netId: number;
+  ipv4Only: boolean;
+}
+
+// Destroying the previous tunnel can briefly hide the default network or
+// just its DNS. Never borrow DNS from a known different network.
+export function networkForVpnCreation(current: UnderlyingNetwork, observed?: UnderlyingNetwork): UnderlyingNetwork {
+  if (!observed || observed.netId === 0) {
+    return current;
+  }
+  if (current.netId === 0) {
+    return observed;
+  }
+  if (current.netId === observed.netId && current.dns.length === 0 && observed.dns.length > 0) {
+    return { netId: current.netId, dns: observed.dns, ipv4Only: current.ipv4Only };
+  }
+  return current;
+}
+
+// The uplink can change again during destroy/create. Verify the applied
+// routes once, without polling after a retry or a stable snapshot.
+export function shouldRecheckNetwork(reason: string, rebuilt: boolean, dnsCount: number): boolean {
+  return reason !== 'retry' && (rebuilt || dnsCount === 0);
+}
+
 export interface VpnHeartbeat {
   sessionId?: string;
   phase: string;

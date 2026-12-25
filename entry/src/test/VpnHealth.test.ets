@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@ohos/hypium';
-import { ownsVpnStatus, recoverableVpnFailure, vpnHealth, VpnHeartbeat, vpnStoppedSince } from '../main/ets/data/VpnHealth';
+import { networkForVpnCreation, ownsVpnStatus, recoverableVpnFailure, shouldRecheckNetwork, UnderlyingNetwork, vpnHealth, VpnHeartbeat,
+  vpnStoppedSince } from '../main/ets/data/VpnHealth';
 
 function heartbeat(phase: string, reason: string = ''): VpnHeartbeat {
   return { phase: phase, running: phase === 'running', updatedAt: new Date().toISOString(),
@@ -8,6 +9,38 @@ function heartbeat(phase: string, reason: string = ''): VpnHeartbeat {
 
 export default function vpnHealthTest() {
   describe('vpnHealth', () => {
+    it('keeps observed DNS during teardown without overwriting current IPv6 availability', 0, () => {
+      const wifi: UnderlyingNetwork = { netId: 2, dns: ['192.168.0.1'], ipv4Only: true };
+      const missing: UnderlyingNetwork = { netId: 2, dns: [], ipv4Only: false };
+      const offline: UnderlyingNetwork = { netId: 0, dns: [], ipv4Only: false };
+      const restored = networkForVpnCreation(missing, wifi);
+      expect(restored.dns[0]).assertEqual(wifi.dns[0]);
+      expect(restored.ipv4Only).assertFalse();
+      expect(networkForVpnCreation(offline, wifi).netId).assertEqual(2);
+      expect(networkForVpnCreation(missing).dns.length).assertEqual(0);
+    });
+
+    it('never overrides fresh DNS or carries it across distinct networks', 0, () => {
+      const previous: UnderlyingNetwork = { netId: 2, dns: ['192.168.0.1'], ipv4Only: true };
+      const next: UnderlyingNetwork = { netId: 3, dns: [], ipv4Only: true };
+      const fresh: UnderlyingNetwork = { netId: 2, dns: ['192.168.0.2'], ipv4Only: true };
+      expect(networkForVpnCreation(next, previous).dns.length).assertEqual(0);
+      expect(networkForVpnCreation(fresh, previous).dns[0]).assertEqual(fresh.dns[0]);
+    });
+
+    it('rechecks missing DNS once without polling offline or retrying stable routes', 0, () => {
+      expect(shouldRecheckNetwork('propertiesChange', false, 0)).assertTrue();
+      expect(shouldRecheckNetwork('netLost', false, 0)).assertTrue();
+      expect(shouldRecheckNetwork('retry', false, 0)).assertFalse();
+      expect(shouldRecheckNetwork('netAvailable', false, 1)).assertFalse();
+    });
+
+    it('verifies a rebuilt tunnel once even when the first snapshot had DNS', 0, () => {
+      expect(shouldRecheckNetwork('netAvailable', true, 2)).assertTrue();
+      expect(shouldRecheckNetwork('retry', true, 2)).assertFalse();
+      expect(shouldRecheckNetwork('retry', true, 0)).assertFalse();
+    });
+
     it('only a stop after the request supersedes a late start grant', 0, () => {
       const stop = heartbeat('stopped');
       const stamp = Date.parse(stop.updatedAt);

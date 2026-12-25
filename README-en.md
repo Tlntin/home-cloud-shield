@@ -1,6 +1,6 @@
 # <img src="./images/app_logo.png" alt="" width="40" align="center" /> Qiyun Shield
 
-[简体中文](./README.md) · [Install](#installation-options) · [v0.2.7 release notes](./docs/CHANGELOG-0.2.7.md) · [Privacy policy](./entry/src/main/resources/rawfile/privacy-en.md) · [More apps](#more-apps-by-the-author)
+[简体中文](./README.md) · [Install](#installation-options) · [v0.2.8 invitation test notes](./docs/CHANGELOG-0.2.8.md) · [Privacy policy](./entry/src/main/resources/rawfile/privacy-en.md) · [More apps](#more-apps-by-the-author)
 
 Qiyun Shield is a **network diagnostics and DNS filtering tool for HarmonyOS**. Inspect requests from your device, troubleshoot connectivity, and allow or block domains using rules you choose.
 
