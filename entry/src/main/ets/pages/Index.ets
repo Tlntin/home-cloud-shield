@@ -1,29 +1,30 @@
+import { attachControl, clearCardStop, isCardSession, updateWidgetMode } from '../widget/ShieldControl';
+import { refreshWidgets } from '../widget/ShieldState';
+import { filterKeepAlive, keepAliveModes, keepAliveSummary } from '../data/FilterKeepAlive';
 import { advancedResolver, DEFAULT_RESOLVER, dnsCards, DnsServer, moveResolverUp, plainResolver,
   effectiveResolvers, resolverList, resolverLibraryNames, selectedResolvers, probeBootstrap, probeTargets, rankResolvers,
   isPreset, normalizeUpstreamMode, ProxyPortBinding, ResolverLatency, ResolverName, selectProxyPort,
   setResolverName, upstreamModeYaml } from '../data/DnsServers';
-import { VpnLaunchState } from '../data/VpnLaunchState';
+import { AdvancedDnsConfig, FilterSubscription, LangCode, mergedRules, PersistState, RuleProfile, runtimeRules,
+  splitText, upstreamText, VPN_ABILITY_NAME, VPN_BUNDLE_NAME, VPN_MODULE_NAME, vpnWant } from '../data/VpnConfig';
+import { vpnLaunch, START_SETTLE_GRACE_MS, waitForVpnRequest } from '../data/VpnLaunchState';
 import { recoverableVpnFailure, VPN_BACKGROUND_CHECK_MS, VPN_BACKGROUND_STALE_MS, vpnHealth,
   VpnHeartbeat, vpnStoppedSince } from '../data/VpnHealth';
 import { probeResolver } from '../data/DnsProbe';
 import { ConfigRedirect, DnsRewriteRule, mergeDnsRewrites } from '../data/DnsRewrites';
 import { observePageWindow } from '../components/PageWindow';
 import { AbilityConstant, common, ConfigurationConstant, wantAgent, Want, WantAgent } from '@kit.AbilityKit';
-import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { i18n, resourceManager } from '@kit.LocalizationKit';
 import { connection, vpnExtension, socket, http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { notificationManager } from '@kit.NotificationKit';
-import { media } from '@kit.MediaKit';
-import { audio } from '@kit.AudioKit';
 import {
   hdsMaterial, HdsNavDestination, HdsNavDestinationTitleMode, HdsNavigation, HdsNavigationMenuItemOptions,
   HdsNavigationTitleBarOptions, HdsNavigationTitleMode, HdsTabs
 } from '@kit.UIDesignKit';
 import { LengthMetrics, SymbolGlyphModifier, window } from '@kit.ArkUI';
-import { geoLocationManager } from '@kit.LocationKit';
 import { webview } from '@kit.ArkWeb';
 import { taskpool, util } from '@kit.ArkTS';
 import { formatTunnelLine, TunnelLogLabels } from '../data/DebugLogFiles';
@@ -51,7 +52,7 @@ import { DEFAULT_SHIELD_PALETTE, mix as mixTone, paletteAlpha, SHIELD_PALETTES, 
   shieldPalette } from '../theme/ShieldPalette';
 import {
   APP_SPLIT_MAX_BUNDLES, APP_TUNNEL_LOG_FILE, APP_TUNNEL_RULES_MAX_LENGTH, HTTPS_ALL_HOSTS, httpsSystemRootsPath,
-  AppSplitEntry, AppSplitFile, AppSplitMode, isValidBundleName, deviceAppChoices, sharedBundleName,
+  AppSplitEntry, AppSplitMode, isValidBundleName, deviceAppChoices, sharedBundleName,
   normalizeAppSplitList, normalizeAppSplitMode, parseAppSplitDnsAllowlist
 } from '../data/AppSplit';
 import type { PromptAction } from '@ohos.arkui.UIContext';
@@ -63,15 +64,6 @@ import vpnclientbridge from 'libvpnclientbridge.so';
 
 const DOMAIN = 0x0000;
 const TAG = 'vpn_demo_ui';
-const VPN_BUNDLE_NAME = 'com.tlntin.home_cloud_shield';
-const VPN_MODULE_NAME = 'entry';
-const VPN_ABILITY_NAME = 'MyVpnExtAbility';
-// Stage-model ability name = the bare "name" from module.json5 ("EntryAbility"),
-// NOT the bundle-prefixed form. A prefixed name still packages into a WantAgent
-// (creation isn't validated), so keep-alive worked, but it FAILS to resolve when the
-// notification's WantAgent is actually tapped — that's why tapping the persistent
-// notification didn't open the app.
-const ENTRY_ABILITY_NAME = 'EntryAbility';
 const VPN_DIR_NAME = 'vpn';
 const CONFIG_SYNC_PERMISSION: Permissions = 'ohos.permission.DISTRIBUTED_DATASYNC';
 // AdGuardHome (full mode) web admin panel — default port. The effective port is
@@ -112,13 +104,6 @@ const DEBUG_LOG_TAIL_BYTES = 16384;
 // stamping a write on its next tick; past this grace with no post-launch write
 // the snapshot is a leftover of a killed session and declared dead.
 const LAUNCH_STATUS_GRACE_MS = 5000;
-// After a start request the extension takes a while to come up and transiently
-// reports intermediate phases ('creating', even 'stopped' during a restart).
-// Within this window the watchdog must not declare the service dead (it fired a
-// duplicate start one tick after the first), and the home banner keeps showing
-// "starting" instead of flashing "stopped".
-const START_SETTLE_GRACE_MS = 15000;
-const vpnLaunch = new VpnLaunchState();
 // The in-process proxy may outlive the page that started it.
 let dnsProxyBinding: ProxyPortBinding | undefined;
 let aghHttpBinding: ProxyPortBinding | undefined;
@@ -151,9 +136,6 @@ const STATS_NOTIFICATION_ID = 10010;
 const DEFAULT_NOTIFICATION_REFRESH_SECONDS = 2;
 const NOTIFICATION_REFRESH_MIN_SECONDS = 1;
 const NOTIFICATION_REFRESH_MAX_SECONDS = 5;
-// DATA_TRANSFER keep-alive progress refresh. The system cancels the task if the
-// progress isn't updated for 10 minutes; once a minute leaves ample margin.
-const DATA_TRANSFER_PROGRESS_INTERVAL_MS = 60000;
 const ME_ACTION_APPTEST = 'appTest';
 const ME_ACTION_FEEDBACK = 'feedback';
 const PROJECT_URL = 'https://github.com/Tlntin/home-cloud-shield';
@@ -189,9 +171,6 @@ const WANT_QUERY_LOG_FILE_PATH = 'queryLogFilePath';
 const WANT_DEBUG_LOG_FILE_PATH = 'debugLogFilePath';
 const WANT_UPSTREAM_DNS_FILE_PATH = 'upstreamDnsFilePath';
 const DEFAULT_UPSTREAM_DNS_IP = DEFAULT_RESOLVER;
-// Sentinel first line of upstream.txt that turns on auto upstream (follow the
-// system/router DNS). Must match UPSTREAM_AUTO_MARKER in MyVpnExtAbility.
-const UPSTREAM_AUTO_MARKER = '__AUTO__';
 const WANT_DNS_CACHE_TTL_SECONDS = 'dnsCacheTtlSeconds';
 const WANT_LOG_RETENTION_DAYS = 'logRetentionDays';
 const WANT_LOG_MAX_SIZE_MB = 'logMaxSizeMb';
@@ -201,7 +180,6 @@ const DEFAULT_DNS_CACHE_TTL_SECONDS = 3600;
 const CUSTOM_BLOCK_RULE_PROFILE_ID = 'custom_block_rules';
 const MIGRATED_HTTPS_RULE_PROFILE_ID = 'hcs_migrated_https_path_rules';
 const CUSTOM_ALLOW_RULE_PROFILE_ID = 'custom_allow_rules';
-type LangCode = 'zhHans' | 'en' | 'zhHant';
 type PreferredLangCode = 'zh-Hans' | 'en-Latn-US' | 'zh-Hant';
 type LanguageKey =
   'appTitle' | 'homeTitle' | 'configTitle' | 'meTitle' | 'settingsTitle' | 'homeSubtitle' | 'configSubtitle' | 'meSubtitle' | 'settingsSubtitle'
@@ -753,36 +731,12 @@ interface DomainQueryStats {
   lastTs: number;
 }
 
-interface RuleProfile {
-  id: string;
-  name: string;
-  content: string;
-  enabled: boolean;
-  updatedAt: number;
-  builtIn?: boolean;
-}
-
 type QueryActionFilter = 'all' | 'allowed' | 'blocked';
 type QuickRuleState = 'none' | 'block' | 'allow';
 
 interface QuickRuleDialogButton {
   value: string;
   action: () => void;
-}
-
-// An online filter shared by both DNS engines.
-interface FilterSubscription {
-  id: number;
-  name: string;
-  url: string;
-  enabled: boolean;
-  // Local download/validation status. The app fetches each enabled list, validates
-  // it looks like a rule list, and caches it on disk: 'ok' (downloaded + valid),
-  // 'failed' (unreachable or not a rule list — force-disabled), 'loading', or
-  // undefined (not fetched yet). `lines` is the cached rule-line count.
-  state?: string;
-  lines?: number;
-  err?: string;
 }
 
 // Result of fetching a URL's text body.
@@ -798,17 +752,6 @@ interface UrlFetchResult {
 // AdGuardHome in the extension process, so their state is not visible here.
 interface AghProxyStats {
   running: boolean;
-}
-
-// Full-mode AdGuardHome advanced DNS settings.
-interface AdvancedDnsConfig {
-  blockingMode: string;   // default | nxdomain | refused | null_ip
-  upstreamMode: string;   // load_balance | parallel | fastest_addr | sequential
-  enableDnssec: boolean;
-  cacheEnabled: boolean;
-  cacheSizeMb: number;
-  cacheOptimistic: boolean;
-  ratelimit: number;      // 0 = unlimited
 }
 
 // Passed by reference to settings @Builder helpers so they re-render when the
@@ -858,55 +801,6 @@ function defaultAdvancedDnsConfig(): AdvancedDnsConfig {
     cacheOptimistic: true,
     ratelimit: 0,
   };
-}
-
-interface PersistState {
-  // Read only to remove generated service rules from older installations.
-  blockedServiceIds?: string[];
-  configSyncEnabled?: boolean;
-  configSyncDeviceId?: string;
-  keepAliveEnabled?: boolean;
-  audioKeepAliveEnabled?: boolean;
-  locationKeepAliveEnabled?: boolean;
-  dataTransferKeepAliveEnabled?: boolean;
-  autoStartFilterEnabled?: boolean;
-  persistentNotificationEnabled?: boolean;
-  notificationRefreshSeconds?: number;
-  language?: LangCode;
-  themeMode?: number;
-  paletteId?: string;
-  ruleProfiles?: RuleProfile[];
-  dnsCacheTtlSeconds?: number;
-  blockAaaa?: boolean;
-  blockIpv6Connections?: boolean;
-  upstreamDnsIp?: string;
-  savedResolvers?: string[];
-  resolverNames?: ResolverName[];
-  autoSortResolvers?: boolean;
-  probeOnNetworkChange?: boolean;
-  upstreamAutoEnabled?: boolean;
-  logRetentionDays?: number;
-  logMaxSizeMb?: number;
-  logRetentionDefaultsApplied?: boolean;
-  clearDnsLogOnStart?: boolean;
-  clearDebugLogOnStart?: boolean;
-  fullModeEnabled?: boolean;
-  proxyModeEnabled?: boolean;
-  dnsProxyPort?: string;
-  aghHttpPort?: string;
-  aghWebEnabled?: boolean;
-  filterSubscriptions?: FilterSubscription[];
-  dnsRewrites?: DnsRewriteRule[];
-  advancedDns?: AdvancedDnsConfig;
-  disclaimerAccepted?: boolean;
-  appSplitMode?: string;
-  appSplitList?: AppSplitEntry[];
-  appSplitDnsAllowlistEnabled?: boolean;
-  appSplitDnsAllowlist?: string;
-  appTunnelEnabled?: boolean;
-  appTunnelRules?: string;
-  httpsPathsEnabled?: boolean;
-  httpsPaths?: string;
 }
 
 // Mirror of NotifyConfig in MyVpnExtAbility — the on-disk shape of notify.json.
@@ -1413,19 +1307,7 @@ struct Index {
   // Sub pages of the "Me" tab (settings, per-app routing) live on this stack so
   // they get the same immersive title bar, back button and swipe-back.
   private meStack: NavPathStack = new NavPathStack();
-  private continuousTaskId: number = -1;
-  // DATA_TRANSFER keep-alive: the system cancels the task unless its live-view
-  // progress notification is refreshed (first update within 10 min), so a timer
-  // republishes it on the notification id returned by startBackgroundRunning.
-  private dataTransferNotificationId: number = -1;
-  private dataTransferTimer: number = -1;
-  private dataTransferTick: number = 0;
-  private continuousTaskListenersOn: boolean = false;
   private accessTokenId: number = -1;
-  private avPlayer?: media.AVPlayer;
-  private audioRelease?: Promise<void>;
-  private audioSessionManager?: audio.AudioSessionManager;
-  private locationListening: boolean = false;
   private releaseWindow?: () => void;
   private suppressRuntimeArtifacts: boolean = false;
   private promptAction?: PromptAction;
@@ -1587,26 +1469,7 @@ struct Index {
   }
 
   private buildMergedRulesText(runtime: boolean = true): string {
-    const chunks: string[] = [];
-    let customStarted = false;
-    this.ruleProfiles.forEach((profile: RuleProfile) => {
-      if (!profile.enabled) {
-        return;
-      }
-      let normalized = this.normalizeRuleContent(profile.content).trim();
-      if (runtime && normalized.includes('! hcs:disabled ')) {
-        normalized = normalized.split('\n').filter((line: string) => ruleLineText(line) === line.trim()).join('\n').trim();
-      }
-      if (normalized.length > 0) {
-        if (runtime && profile.builtIn && !customStarted) {
-          chunks.push('! hcs:custom');
-          customStarted = true;
-        }
-        // A comment in an imported list must never elevate its priority.
-        chunks.push(runtime ? normalized.replace(/^[^\S\n]*! hcs:(?:custom[^\S\n]*|subs[^\n]*)$/gm, '') : normalized);
-      }
-    });
-    return chunks.join('\n\n');
+    return mergedRules(this.ruleProfiles, runtime);
   }
 
   // Trilingual inline label helper (en / zhHans / zhHant).
@@ -1617,18 +1480,8 @@ struct Index {
   // Only generated cache basenames go into the runtime manifest. Keep downloaded
   // rules out of the editor, exports and the custom priority tier.
   private writeRuntimeRules(text: string): boolean {
-    if (!this.fullModeEnabled) {
-      const files = new Set<string>();
-      for (const sub of this.filterSubscriptions) {
-        if (sub.enabled && sub.state !== 'failed' && this.fileByteSize(this.subCacheFilePath(sub.url)) > 0) {
-          files.add(subscriptionCacheName(sub.url));
-        }
-      }
-      if (files.size > 0) {
-        text = '! hcs:subs ' + Array.from(files).join(' ') + '\n' + text;
-      }
-    }
-    return this.writeAtomicTextFile(this.rulesFilePath, text);
+    const rules = runtimeRules(text, this.fullModeEnabled, this.filterSubscriptions, this.subsCacheDir());
+    return this.writeAtomicTextFile(this.rulesFilePath, rules);
   }
 
   private applySubscriptionChanges(): void {
@@ -4160,8 +4013,7 @@ struct Index {
   // extension follows the system/router DNS) followed by the manual list as the
   // fallback, or just the manual list when auto is off.
   private upstreamFileText(): string {
-    const manual: string = this.upstreamDnsInput.trim();
-    return this.upstreamAutoEnabled ? `${UPSTREAM_AUTO_MARKER}\n${manual}` : manual;
+    return upstreamText(this.persistSnapshot());
   }
 
   private writeUpstreamFile(): boolean {
@@ -5637,12 +5489,43 @@ struct Index {
       this.showFirstRunDisclaimer = true;
     }
     this.applyPreferredLanguage(this.language);
+    filterKeepAlive.attach({
+      status: (running: boolean, text: string) => {
+        this.keepAliveRunning = running;
+        if (text) this.keepAliveStatusText = text;
+      },
+      log: (line: string) => this.appendDebugLog(line),
+      label: (key: string) => this.t(key as LanguageKey),
+      counts: () => this.dataTransferNotifyText()
+    });
     // Make sure notify.json exists with the current settings/labels before any
     // (auto-)start, so the extension reads a fresh config on launch.
     this.writeNotifyConfigFile();
     this.ensureRuleProfilesInitialized();
     this.migrateLegacyHTTPSRules();
-    this.autoStartPending = this.autoStartFilterEnabled && !vpnLaunch.manualStopPending;
+    const cardAction = attachControl({
+      ready: () => !this.pageDisposed && !this.busy && !this.stopping && !this.autoRestarting &&
+        !this.showFirstRunDisclaimer && !this.configSyncBusy &&
+        !this.dnsProxyRunning && !this.proxyModeEnabled,
+      change: (start: boolean, pending: boolean, success: boolean) => {
+        this.autoStartPending = false;
+        this.busy = pending;
+        this.stopping = pending && !start;
+        this.vpnManuallyStopped = !start && (pending || success);
+        this.vpnDesiredRunning = !pending && (start ? success : !success);
+        if (pending) {
+          this.stopVpnHealthTimer();
+          this.autoRestartAttempts = 0;
+          this.autoRestartGaveUp = false;
+        } else {
+          this.refreshStatus();
+          if (this.vpnDesiredRunning) this.startVpnHealthTimer();
+        }
+      }
+    });
+    updateWidgetMode(this.getHostContext().filesDir, this.disclaimerAccepted, this.proxyModeEnabled);
+    this.autoStartPending = this.autoStartFilterEnabled && !vpnLaunch.manualStopPending &&
+      (this.proxyModeEnabled || !cardAction);
     this.applyTheme(this.themeMode);
     this.releaseWindow = observePageWindow(this.getHostContext(), (win) => this.updateWindowAvoidPadding(win));
     if (this.keepAliveStatusText.length === 0) {
@@ -5670,6 +5553,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    attachControl();
+    filterKeepAlive.attach();
     this.pageDisposed = true;
     this.stopVpnHealthTimer();
     this.autoStartPending = false;
@@ -5814,50 +5699,7 @@ struct Index {
   }
 
   private buildVpnWant(): Want {
-    return {
-      deviceId: '',
-      bundleName: VPN_BUNDLE_NAME,
-      moduleName: VPN_MODULE_NAME,
-      abilityName: VPN_ABILITY_NAME,
-      parameters: {
-        statusFilePath: this.statusFilePath,
-        rulesFilePath: this.rulesFilePath,
-        queryLogFilePath: this.queryLogFilePath,
-        debugLogFilePath: this.debugLogFilePath,
-        upstreamDnsFilePath: this.upstreamDnsFilePath,
-        blockAaaa: this.blockAaaa,
-        blockIpv6Connections: this.blockIpv6Connections,
-        dnsCacheTtlSeconds: this.dnsCacheTtlSeconds,
-        logRetentionDays: this.logRetentionDays,
-        logMaxSizeMb: this.logMaxSizeMb,
-        clearDnsLogOnStart: this.clearDnsLogOnStart,
-        clearDebugLogOnStart: this.clearDebugLogOnStart,
-        filterMode: this.fullModeEnabled ? 'full' : 'lightweight',
-        // Exclude lists that failed to download/validate — the full engine should
-        // not try to fetch a URL we already know is broken or not a rule list.
-        aghFiltersJson: JSON.stringify(
-          this.filterSubscriptions.filter((s: FilterSubscription) => s.state !== 'failed')),
-        aghRewritesJson: JSON.stringify(this.dnsRewrites),
-        aghAdvancedJson: JSON.stringify(this.advancedDns),
-        aghHttpPort: this.aghHttpPortNumber(),
-        aghWebEnabled: this.aghWebEnabled,
-        appSplitMode: this.appSplitMode,
-        appSplitBundles: JSON.stringify(this.appSplitEnabledBundles()),
-      },
-    };
-  }
-
-  private buildKeepAliveWantAgentInfo(): wantAgent.WantAgentInfo {
-    return {
-      wants: [{
-        bundleName: VPN_BUNDLE_NAME,
-        moduleName: VPN_MODULE_NAME,
-        abilityName: ENTRY_ABILITY_NAME,
-      }],
-      actionType: wantAgent.OperationType.START_ABILITY,
-      requestCode: 0,
-      wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-    };
+    return vpnWant(this.persistSnapshot());
   }
 
   private clampNotificationRefreshSeconds(value: number): number {
@@ -5976,8 +5818,9 @@ struct Index {
     if (signature === this.lastNotifyCountsSignature) {
       return;
     }
+    if (!this.writeAtomicTextFile(this.notifyCountsFilePath, JSON.stringify(counts))) return;
     this.lastNotifyCountsSignature = signature;
-    this.writeTextFile(this.notifyCountsFilePath, JSON.stringify(counts));
+    if (!this.status.running && !this.busy && this.dnsDbReady) refreshWidgets(this.getHostContext().filesDir);
   }
 
   // ---- Proxy-mode notification (published by this process) ------------------
@@ -5987,7 +5830,7 @@ struct Index {
       return this.notificationWantAgent;
     }
     try {
-      this.notificationWantAgent = await wantAgent.getWantAgent(this.buildKeepAliveWantAgentInfo());
+      this.notificationWantAgent = await wantAgent.getWantAgent(filterKeepAlive.buildKeepAliveWantAgentInfo());
     } catch (err) {
       this.appendDebugLog(`==/vpn_ui/notify_wantagent_error/ ${this.errorMessage(err)}`);
     }
@@ -6301,9 +6144,8 @@ struct Index {
     }
   }
 
-  private savePersistState(): boolean {
-    this.syncKeepAliveEnabledFlag();
-    const state: PersistState = {
+  private persistSnapshot(): PersistState {
+    return {
       configSyncEnabled: this.configSyncEnabled,
       configSyncDeviceId: this.configSyncDeviceId,
       keepAliveEnabled: this.keepAliveEnabled,
@@ -6349,11 +6191,16 @@ struct Index {
       httpsPathsEnabled: this.httpsPathsEnabled,
       httpsPaths: this.httpsPaths
     };
-    const serialized = JSON.stringify(state);
+  }
+
+  private savePersistState(): boolean {
+    this.syncKeepAliveEnabledFlag();
+    const serialized = JSON.stringify(this.persistSnapshot());
     // Settings and rules share this file. A short write must leave the previous snapshot intact.
     if (!this.writeAtomicTextFile(this.stateFilePath, serialized)) {
       return false;
     }
+    updateWidgetMode(this.getHostContext().filesDir, this.disclaimerAccepted, this.proxyModeEnabled);
     // Mirror the notification settings (and current localized labels) into
     // notify.json so the running VPN extension applies any change live.
     this.writeNotifyConfigFile();
@@ -6461,9 +6308,6 @@ struct Index {
     this.refreshQueryLog();
     this.refreshDebugLog();
     this.checkLogMaintenance();
-    // Capture the cumulative baseline for the VPN extension's notification (it
-    // adds its live native delta on top). Deduped internally.
-    this.writeNotifyCountsFile();
     // DNS-proxy mode has no status pump; poll the in-process native flag so a
     // dead proxy is noticed (and can be auto-restarted) instead of the toggle
     // staying stuck on "running".
@@ -6598,7 +6442,7 @@ struct Index {
   private endVpnMonitoring(gaveUp: boolean): void {
     this.vpnDesiredRunning = false;
     this.stopVpnHealthTimer();
-    if (this.dnsProxyRunning || (!this.keepAliveRunning && this.continuousTaskId < 0)) {
+    if (this.dnsProxyRunning || (!this.keepAliveRunning && filterKeepAlive.continuousTaskId < 0)) {
       return;
     }
     // Keep a new start from reusing a continuous task midway through shutdown.
@@ -6654,7 +6498,7 @@ struct Index {
         // LAUNCH_STATUS_GRACE_MS.
         this.launchStatusPending = true;
         this.suppressRuntimeArtifacts = false;
-        if (this.autoStartFilterEnabled && !this.proxyModeEnabled) {
+        if (this.autoStartFilterEnabled && !this.proxyModeEnabled && !isCardSession(snapshot.sessionId)) {
           this.status = this.updatedStatus('starting', this.t('autoStarting'));
         } else {
           this.status = this.normalizeStatusSnapshot(snapshot);
@@ -6779,6 +6623,12 @@ struct Index {
       // even before any new row is ingested.
       if (ingested > 0 || !this.recentRowsLoaded) {
         this.querySummary = this.statsToQuerySummary();
+      }
+      // A card-started session already has a baseline. Don't replace it with
+      // the page's initial zeros before loading and ingesting the DNS history.
+      if (!this.pageDisposed && !this.busy && !this.stopping && !this.launchStatusPending &&
+        !this.appLogReader.hasBacklog && !this.aghLogReader.hasBacklog) {
+        this.writeNotifyCountsFile();
       }
 
       // The filtered count + current page only matter while the requests sheet
@@ -7082,20 +6932,6 @@ struct Index {
     }
   }
 
-  private async waitForVpnRequest(request: Promise<void>): Promise<boolean> {
-    let timer = -1;
-    try {
-      return await Promise.race([
-        request.then(() => true),
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), START_SETTLE_GRACE_MS);
-        })
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   private async startVpn(auto: boolean = false, restart: boolean = false, evidence: string = ''): Promise<void> {
     if (this.pageDisposed || this.busy ||
       (!this.status.running && Date.now() - vpnLaunch.requestedAt < START_SETTLE_GRACE_MS)) {
@@ -7123,6 +6959,7 @@ struct Index {
       return;
     }
     const seq = vpnLaunch.claim();
+    clearCardStop();
     this.vpnManuallyStopped = false;
     this.busy = true;
     this.errorText = '';
@@ -7134,7 +6971,7 @@ struct Index {
       // issuing any further stop or start, including on a newly created page.
       const pendingStop = vpnLaunch.pendingStop;
       if (pendingStop !== undefined) {
-        if (!(await this.waitForVpnRequest(pendingStop))) {
+        if (!(await waitForVpnRequest(pendingStop))) {
           this.appendDebugLog('==/vpn_ui/start_wait_stop_timeout/');
           this.showPermissionProbeTimeout();
           return;
@@ -7159,7 +6996,7 @@ struct Index {
         if (state === 1) {
           try {
             const stop = vpnLaunch.trackStop(vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
-            if (!(await this.waitForVpnRequest(stop))) {
+            if (!(await waitForVpnRequest(stop))) {
               this.appendDebugLog('==/vpn_ui/recovery_stop_timeout/');
               return;
             }
@@ -7176,7 +7013,7 @@ struct Index {
         !wasRunning) {
         try {
           const stop = vpnLaunch.trackStop(vpnExtension.stopVpnExtensionAbility(this.buildVpnWant()));
-          const stopped = await this.waitForVpnRequest(stop);
+          const stopped = await waitForVpnRequest(stop);
           if (!stopped) {
             this.vpnStartTimedOut = true;
             this.appendDebugLog('==/vpn_ui/start_recovery_stop_timeout/');
@@ -7238,7 +7075,7 @@ struct Index {
       const issuedAt = Date.now();
       const startRequest = vpnExtension.startVpnExtensionAbility(this.buildVpnWant());
       vpnLaunch.trackStart(startRequest);
-      if (!(await this.waitForVpnRequest(startRequest))) {
+      if (!(await waitForVpnRequest(startRequest))) {
         if (!vpnLaunch.owns(seq)) {
           return;
         }
@@ -7310,7 +7147,7 @@ struct Index {
     vpnLaunch.requestedAt = Date.now();
     this.vpnDesiredRunning = true;
     this.startVpnHealthTimer();
-    if (!this.busy && this.keepAliveModeList().length > 0 && this.continuousTaskId < 0) {
+    if (!this.busy && this.keepAliveModeList().length > 0 && filterKeepAlive.continuousTaskId < 0) {
       this.busy = true;
       try {
         await this.startLongTaskKeepAlive();
@@ -7353,7 +7190,7 @@ struct Index {
     this.busy = true;
     const seq = vpnLaunch.claim();
     try {
-      if (vpnLaunch.pendingStop !== undefined && !(await this.waitForVpnRequest(vpnLaunch.pendingStop))) {
+      if (vpnLaunch.pendingStop !== undefined && !(await waitForVpnRequest(vpnLaunch.pendingStop))) {
         this.showPermissionProbeTimeout();
         return false;
       }
@@ -7363,7 +7200,7 @@ struct Index {
       if (this.status.running) {
         return true;
       }
-      const completed = await this.waitForVpnRequest(this.probeVpnPermission(seq));
+      const completed = await waitForVpnRequest(this.probeVpnPermission(seq));
       if (!vpnLaunch.owns(seq)) {
         return false;
       }
@@ -7638,65 +7475,12 @@ struct Index {
       this.dataTransferKeepAliveEnabled;
   }
 
-  private keepAliveModeList(): Array<string> {
-    const list: Array<string> = [];
-    if (this.audioKeepAliveEnabled) {
-      list.push('audioPlayback');
-    }
-    if (this.locationKeepAliveEnabled) {
-      list.push('location');
-    }
-    if (this.dataTransferKeepAliveEnabled) {
-      list.push('dataTransfer');
-    }
-    return list;
+  private keepAliveModeList(): string[] {
+    return keepAliveModes(this.audioKeepAliveEnabled, this.locationKeepAliveEnabled, this.dataTransferKeepAliveEnabled);
   }
 
   private keepAliveModeSummary(active: boolean): string {
-    const modes: Array<string> = [];
-    if (this.audioKeepAliveEnabled) {
-      modes.push(this.t('audioMode'));
-    }
-    if (this.locationKeepAliveEnabled) {
-      modes.push(this.t('locationMode'));
-    }
-    if (this.dataTransferKeepAliveEnabled) {
-      modes.push(this.t('dataTransferMode'));
-    }
-    if (modes.length === 0) {
-      return this.t('keepAliveOffStatus');
-    }
-    const label: string = modes.join(' + ');
-    return active ? `${this.t('keepAliveActivePrefix')}: ${label}` : `${this.t('keepAliveArmedPrefix')}: ${label}`;
-  }
-
-  private activateAudioMixMode(): void {
-    try {
-      if (this.audioSessionManager === undefined) {
-        const audioManager = audio.getAudioManager();
-        this.audioSessionManager = audioManager.getSessionManager();
-      }
-      const sessionManager: audio.AudioSessionManager | undefined = this.audioSessionManager;
-      if (sessionManager === undefined) {
-        return;
-      }
-      const strategy: audio.AudioSessionStrategy = {
-        concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_MIX_WITH_OTHERS
-      };
-      sessionManager.activateAudioSession(strategy).catch(() => {
-      });
-    } catch (_) {
-    }
-  }
-
-  private deactivateAudioSession(): void {
-    try {
-      const sessionManager: audio.AudioSessionManager | undefined = this.audioSessionManager;
-      if (sessionManager !== undefined) {
-        sessionManager.deactivateAudioSession();
-      }
-    } catch (_) {
-    }
+    return keepAliveSummary(active, this.keepAliveModeList(), (key: string) => this.t(key as LanguageKey));
   }
 
   private async toggleAudioKeepAlive(enabled: boolean): Promise<void> {
@@ -7727,125 +7511,6 @@ struct Index {
   private dataTransferNotifyText(): string {
     return `${this.t('blocked')} ${this.formatCount(this.querySummary.blocked)}  ·  ` +
       `${this.t('allowed')} ${this.formatCount(this.querySummary.allowed)}`;
-  }
-
-  private publishDataTransferProgress(): void {
-    if (this.dataTransferNotificationId < 0) {
-      return;
-    }
-    // There is no real "download" — the bar just keeps advancing so the system
-    // sees a live, updating transfer task.
-    this.dataTransferTick = (this.dataTransferTick + 1) % 100;
-    const template: notificationManager.NotificationTemplate = {
-      name: 'downloadTemplate',
-      data: {
-        title: this.t('dataTransferNotifyTitle'),
-        fileName: this.dataTransferNotifyText(),
-        progressValue: this.dataTransferTick,
-      }
-    };
-    const request: notificationManager.NotificationRequest = {
-      id: this.dataTransferNotificationId,
-      notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
-      content: {
-        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW,
-        systemLiveView: {
-          typeCode: 8,
-          title: this.t('dataTransferNotifyTitle'),
-          text: this.dataTransferNotifyText(),
-        }
-      },
-      template: template,
-    };
-    notificationManager.publish(request).catch((err: BusinessError) => {
-      this.appendDebugLog(`==/vpn_ui/data_transfer_publish_error/ ${this.errorMessage(err)}`);
-    });
-  }
-
-  private startDataTransferProgress(notificationId: number): void {
-    this.stopDataTransferProgress();
-    this.dataTransferNotificationId = notificationId;
-    this.dataTransferTick = 0;
-    this.publishDataTransferProgress();
-    this.dataTransferTimer = setInterval(() => {
-      this.publishDataTransferProgress();
-    }, DATA_TRANSFER_PROGRESS_INTERVAL_MS);
-    this.appendDebugLog(`==/vpn_ui/data_transfer_started/ notificationId=${notificationId}`);
-  }
-
-  private stopDataTransferProgress(): void {
-    if (this.dataTransferTimer >= 0) {
-      clearInterval(this.dataTransferTimer);
-      this.dataTransferTimer = -1;
-    }
-    this.dataTransferNotificationId = -1;
-  }
-
-  // The system may cancel or suspend a continuous task on its own (e.g. a
-  // DATA_TRANSFER task whose throughput is too low, or audio that isn't
-  // playing). Registering the suspend listener makes the system suspend the
-  // task first instead of cancelling it outright; either way, reflect it in the
-  // UI so the keep-alive state shown isn't stale.
-  private registerContinuousTaskListeners(): void {
-    if (this.continuousTaskListenersOn) {
-      return;
-    }
-    try {
-      backgroundTaskManager.on('continuousTaskCancel', (info: backgroundTaskManager.ContinuousTaskCancelInfo) => {
-        this.appendDebugLog(`==/vpn_ui/keepalive_cancelled/ id=${info.id} reason=${info.reason}`);
-        if (info.id !== this.continuousTaskId) {
-          return;
-        }
-        this.continuousTaskId = -1;
-        this.keepAliveRunning = false;
-        this.stopDataTransferProgress();
-        this.stopLocationPolling();
-        void this.stopSilentAudioPlayback();
-        this.keepAliveStatusText = this.t('keepAliveCancelledBySystem');
-      });
-      backgroundTaskManager.on('continuousTaskSuspend', (info: backgroundTaskManager.ContinuousTaskSuspendInfo) => {
-        this.appendDebugLog(`==/vpn_ui/keepalive_suspend/ id=${info.continuousTaskId} suspended=${info.suspendState} reason=${info.suspendReason}`);
-      });
-      backgroundTaskManager.on('continuousTaskActive', (info: backgroundTaskManager.ContinuousTaskActiveInfo) => {
-        this.appendDebugLog(`==/vpn_ui/keepalive_active/ id=${info.id}`);
-      });
-      this.continuousTaskListenersOn = true;
-    } catch (err) {
-      this.appendDebugLog(`==/vpn_ui/keepalive_listener_error/ ${this.errorMessage(err)}`);
-    }
-  }
-
-  private async startLocationPolling(): Promise<void> {
-    if (this.locationListening) {
-      return;
-    }
-    try {
-      const request: geoLocationManager.LocationRequest = {
-        priority: geoLocationManager.LocationRequestPriority.LOW_POWER,
-        scenario: geoLocationManager.LocationRequestScenario.UNSET,
-        timeInterval: 60,
-        distanceInterval: 0,
-        maxAccuracy: 0
-      };
-      // Keep the low-power request, without opening a log file on every fix.
-      geoLocationManager.on('locationChange', request, (_location: geoLocationManager.Location) => {});
-      this.locationListening = true;
-      this.appendDebugLog('==/vpn_ui/location_keepalive_started/');
-    } catch (err) {
-      this.appendDebugLog(`==/vpn_ui/location_keepalive_error/ ${this.errorMessage(err)}`);
-    }
-  }
-
-  private stopLocationPolling(): void {
-    if (!this.locationListening) {
-      return;
-    }
-    try {
-      geoLocationManager.off('locationChange');
-    } catch (_) {
-    }
-    this.locationListening = false;
-    this.appendDebugLog('==/vpn_ui/location_keepalive_stopped/');
   }
 
   private async getSelfAccessTokenId(): Promise<number> {
@@ -7918,166 +7583,12 @@ struct Index {
   }
 
   private async startLongTaskKeepAlive(): Promise<void> {
-    if (this.continuousTaskId >= 0) {
-      this.keepAliveRunning = true;
-      this.keepAliveStatusText = this.keepAliveModeSummary(true);
-      return;
-    }
-
-    const modeList: Array<string> = this.keepAliveModeList();
-    if (modeList.length === 0) {
-      this.keepAliveRunning = false;
-      this.keepAliveStatusText = this.t('keepAliveOffStatus');
-      return;
-    }
-
-    try {
-      const wantAgentObj: WantAgent = await wantAgent.getWantAgent(this.buildKeepAliveWantAgentInfo());
-      const taskInfo: backgroundTaskManager.ContinuousTaskNotification =
-        await backgroundTaskManager.startBackgroundRunning(this.getHostContext(), modeList, wantAgentObj);
-      if (taskInfo.continuousTaskId === undefined) {
-        this.keepAliveRunning = false;
-        this.keepAliveStatusText = this.t('keepAliveStartFailed');
-        return;
-      }
-      this.continuousTaskId = taskInfo.continuousTaskId;
-      this.registerContinuousTaskListeners();
-      if (this.dataTransferKeepAliveEnabled) {
-        // With several modes the returned notificationId is the data-transfer
-        // one (the others share a merged notification).
-        this.startDataTransferProgress(taskInfo.notificationId);
-      }
-      if (this.audioKeepAliveEnabled) {
-        await this.startSilentAudioPlayback();
-      }
-      if (this.continuousTaskId !== taskInfo.continuousTaskId) {
-        return;
-      }
-      if (this.locationKeepAliveEnabled) {
-        await this.startLocationPolling();
-      }
-      if (this.continuousTaskId !== taskInfo.continuousTaskId) {
-        return;
-      }
-      this.keepAliveRunning = true;
-      this.keepAliveStatusText = this.keepAliveModeSummary(true);
-      this.appendDebugLog(`==/vpn_ui/keepalive_started/ id=${this.continuousTaskId}`);
-    } catch (err) {
-      this.keepAliveRunning = false;
-      this.keepAliveStatusText = `${this.t('keepAliveErrorPrefix')}: ${this.errorMessage(err)}`;
-      this.appendDebugLog(`==/vpn_ui/keepalive_error/ ${this.keepAliveStatusText}`);
-    }
+    await filterKeepAlive.start(this.getHostContext(), this.persistSnapshot());
   }
 
   private async stopLongTaskKeepAlive(notify: boolean): Promise<void> {
-    const wasActive = this.continuousTaskId >= 0;
-    this.continuousTaskId = -1;
+    await filterKeepAlive.stop(notify);
     this.keepAliveRunning = false;
-    this.stopDataTransferProgress();
-    this.stopLocationPolling();
-    await this.stopSilentAudioPlayback();
-    if (wasActive) {
-      try {
-        await backgroundTaskManager.stopBackgroundRunning(this.getHostContext());
-        this.appendDebugLog('==/vpn_ui/keepalive_stopped/');
-      } catch (err) {
-        this.appendDebugLog(`==/vpn_ui/keepalive_stop_error/ ${this.errorMessage(err)}`);
-      }
-    }
-    if (notify) {
-      this.keepAliveStatusText = this.t('keepAliveOffStatus');
-    }
-  }
-
-  private async startSilentAudioPlayback(): Promise<void> {
-    const owner = this.continuousTaskId;
-    try {
-      if (this.avPlayer !== undefined || this.audioRelease !== undefined) {
-        await this.stopSilentAudioPlayback();
-      }
-      if (owner < 0 || owner !== this.continuousTaskId) {
-        return;
-      }
-      this.activateAudioMixMode();
-      const player: media.AVPlayer = await media.createAVPlayer();
-      if (owner !== this.continuousTaskId) {
-        await player.release();
-        return;
-      }
-      this.avPlayer = player;
-      player.on('stateChange', (state: string) => {
-        if (this.avPlayer !== player || owner !== this.continuousTaskId) {
-          return;
-        }
-        if (state === 'initialized') {
-          player.audioRendererInfo = {
-            usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
-            rendererFlags: 0
-          };
-          player.prepare();
-        } else if (state === 'prepared') {
-          player.loop = true;
-          player.setVolume(0);
-          player.play();
-        } else if (state === 'paused') {
-          player.play();
-        } else if (state === 'error') {
-          this.appendDebugLog('==/vpn_ui/audio_restart/');
-          void this.restartSilentAudio();
-        }
-      });
-      const context = this.getHostContext();
-      const rawFd = context.resourceManager.getRawFdSync('silence.wav');
-      player.fdSrc = { fd: rawFd.fd, offset: rawFd.offset, length: rawFd.length };
-    } catch (err) {
-      if (owner === this.continuousTaskId) {
-        this.keepAliveStatusText = `Silent audio failed: ${this.errorMessage(err)}`;
-        await this.stopSilentAudioPlayback();
-      }
-    }
-  }
-
-  private async restartSilentAudio(): Promise<void> {
-    const owner = this.continuousTaskId;
-    await this.stopSilentAudioPlayback();
-    if (owner === this.continuousTaskId && this.keepAliveRunning && this.audioKeepAliveEnabled) {
-      await this.startSilentAudioPlayback();
-    }
-  }
-
-  private async stopSilentAudioPlayback(): Promise<void> {
-    if (this.audioRelease !== undefined) {
-      return this.audioRelease;
-    }
-    const player = this.avPlayer;
-    this.avPlayer = undefined;
-    this.deactivateAudioSession();
-    if (player === undefined) {
-      return;
-    }
-    // ResourceManager closes raw files by name. Do not reopen silence.wav
-    // until the previous player's asynchronous release and close have finished.
-    this.audioRelease = this.releaseSilentPlayer(player);
-    try {
-      await this.audioRelease;
-    } finally {
-      this.audioRelease = undefined;
-    }
-  }
-
-  private async releaseSilentPlayer(player: media.AVPlayer): Promise<void> {
-    try {
-      player.off('stateChange');
-    } catch (_) {
-    }
-    try {
-      await player.release();
-    } catch (_) {
-    }
-    try {
-      this.getHostContext().resourceManager.closeRawFdSync('silence.wav');
-    } catch (_) {
-    }
   }
 
   private async syncLongTaskKeepAlive(): Promise<void> {
@@ -10708,17 +10219,7 @@ struct Index {
     if (this.appSplitFilePath.length === 0) {
       return false;
     }
-    const cfg: AppSplitFile = { mode: this.appSplitMode, bundles: this.appSplitEnabledBundles() };
-    if (cfg.mode === 'only' && cfg.bundles.length > 0 && this.appSplitDnsAllowlistEnabled) {
-      cfg.dnsAllowlist = parseAppSplitDnsAllowlist(this.appSplitDnsAllowlist);
-    }
-    if (cfg.mode === 'only' && cfg.bundles.length > 0 && this.appTunnelEnabled && this.appTunnelAvailable) {
-      cfg.tunnelRules = this.appTunnelRules;
-      if (this.httpsPathsEnabled) {
-        cfg.httpsPaths = this.httpsPaths.trim() || HTTPS_ALL_HOSTS;
-      }
-    }
-    const content: string = JSON.stringify(cfg);
+    const content = splitText(this.persistSnapshot(), this.appTunnelAvailable);
     if (content === this.lastAppSplitFileContent) {
       return true;
     }
@@ -12334,40 +11835,51 @@ struct Index {
   }
 
   @Builder
+  private HomeProtectionPanel(active: boolean) {
+    Column({ space: 14 }) {
+      Row({ space: 6 }) {
+        Column({ space: 7 }) {
+          Row({ space: 6 }) {
+            Circle({ width: 7, height: 7 }).fill(this.activeRunning() ? '#92F9CC' : '#D7E6FF')
+            Text(this.t('filterStatus')).fontSize(12).fontWeight(FontWeight.Medium).fontColor('#E6FFFFFF')
+          }
+          Text(this.stopping ? this.t('stopping') : this.activeRunning() ? this.t('running') :
+            (this.homeStarting() ? this.t('startingStatus') : this.t('stopped')))
+            .fontSize(28).minFontSize(19).maxFontSize(28).maxLines(2)
+            .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
+            .fontWeight(FontWeight.Bold).fontColor(Color.White)
+          Text(this.activeRunning()
+            ? (this.proxyModeEnabled ? this.tri('Filtering DNS queries sent to the addresses below.',
+              '正在过滤发往下方地址的 DNS 请求。', '正在過濾發往下方位址的 DNS 請求。') : this.t('runningHint'))
+            : (this.homeStarting() ? this.homeStartingHint() : this.homeStoppedHint()))
+            .fontSize(13).lineHeight(19).fontColor('#EFFFFFFF')
+        }
+        .layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Image($r('app.media.shield_glass'))
+          .width(this.windowWidthVp < 360 ? 83 : 110).aspectRatio(1)
+          .objectFit(ImageFit.Contain).accessibilityLevel('no')
+      }
+      .width('100%')
+      this.HomeActions()
+    }
+    .width('100%')
+    .padding({ left: 20, right: 16, top: 15, bottom: 18 })
+    .background(this.MeCardArt(active))
+    .clip(true)
+  }
+
+  @Builder
   private HomeTab() {
     Scroll(this.homeScroller) {
       Column({ space: 13 }) {
         Column() {
-          Column({ space: 14 }) {
-            Row({ space: 6 }) {
-              Column({ space: 7 }) {
-                Row({ space: 6 }) {
-                  Circle({ width: 7, height: 7 }).fill(this.activeRunning() ? '#92F9CC' : '#D7E6FF')
-                  Text(this.t('filterStatus')).fontSize(12).fontWeight(FontWeight.Medium).fontColor('#E6FFFFFF')
-                }
-                Text(this.stopping ? this.t('stopping') : this.activeRunning() ? this.t('running') :
-                  (this.homeStarting() ? this.t('startingStatus') : this.t('stopped')))
-                  .fontSize(28).minFontSize(19).maxFontSize(28).maxLines(2)
-                  .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
-                  .fontWeight(FontWeight.Bold).fontColor(Color.White)
-                Text(this.activeRunning()
-                  ? (this.proxyModeEnabled ? this.tri('Filtering DNS queries sent to the addresses below.',
-                    '正在过滤发往下方地址的 DNS 请求。', '正在過濾發往下方位址的 DNS 請求。') : this.t('runningHint'))
-                  : (this.homeStarting() ? this.homeStartingHint() : this.homeStoppedHint()))
-                  .fontSize(13).lineHeight(19).fontColor('#EFFFFFFF')
-              }
-              .layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Image($r('app.media.shield_glass'))
-                .width(this.windowWidthVp < 360 ? 83 : 110).aspectRatio(1)
-                .objectFit(ImageFit.Contain).accessibilityLevel('no')
-            }
-            .width('100%')
-            this.HomeActions()
+          // ArkUI caches the custom background. Rebuild it when a card changes
+          // protection while the page is hidden, so the color follows the label.
+          if (this.activeRunning()) {
+            this.HomeProtectionPanel(true)
+          } else {
+            this.HomeProtectionPanel(false)
           }
-          .width('100%')
-          .padding({ left: 20, right: 16, top: 15, bottom: 18 })
-          .background(this.MeCardArt(this.activeRunning()))
-          .clip(true)
           Row({ space: 10 }) {
             Column() { this.NetworkModeControl() }.layoutWeight(1)
             this.EngineModePicker(38)

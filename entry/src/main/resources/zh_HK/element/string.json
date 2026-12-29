@@ -1,5 +1,14 @@
 {
   "string": [
+    {"name": "widget_name", "value": "棲雲盾"},
+    {"name": "widget_description", "value": "輕觸卡片任意位置即可開啟或關閉 VPN 過濾。"},
+    {"name": "widget_setup", "value": "請先開啟應用程式"},
+    {"name": "widget_proxy", "value": "請切換至 VPN"},
+    {"name": "widget_active", "value": "防護中"},
+    {"name": "widget_starting", "value": "開啟中"},
+    {"name": "widget_stopping", "value": "關閉中"},
+    {"name": "widget_error", "value": "操作失敗"},
+    {"name": "widget_check", "value": "核對狀態"},
     { "name": "module_desc", "value": "本地 VPN 流量擷取示例" },
     { "name": "EntryAbility_desc", "value": "本地 VPN 控制器" },
     { "name": "EntryAbility_label", "value": "棲雲盾" },

@@ -39,3 +39,25 @@ export class VpnLaunchState {
     }
   }
 }
+
+// After a start request the extension takes a while to come up and transiently
+// reports intermediate phases ('creating', even 'stopped' during a restart).
+// Within this window the watchdog must not declare the service dead (it fired a
+// duplicate start one tick after the first), and the home banner keeps showing
+// "starting" instead of flashing "stopped".
+export const START_SETTLE_GRACE_MS = 15000;
+export const vpnLaunch = new VpnLaunchState();
+
+export async function waitForVpnRequest(request: Promise<void>): Promise<boolean> {
+  let timer = -1;
+  try {
+    return await Promise.race([
+      request.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), START_SETTLE_GRACE_MS);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

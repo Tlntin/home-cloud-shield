@@ -1,5 +1,14 @@
 {
   "string": [
+    {"name": "widget_name", "value": "栖云盾"},
+    {"name": "widget_description", "value": "轻触卡片任意位置即可开启或关闭 VPN 过滤。"},
+    {"name": "widget_setup", "value": "请先打开应用"},
+    {"name": "widget_proxy", "value": "请切换到 VPN"},
+    {"name": "widget_active", "value": "防护中"},
+    {"name": "widget_starting", "value": "开启中"},
+    {"name": "widget_stopping", "value": "关闭中"},
+    {"name": "widget_error", "value": "操作失败"},
+    {"name": "widget_check", "value": "核对状态"},
     { "name": "module_desc", "value": "本地 VPN 流量抓取示例" },
     { "name": "EntryAbility_desc", "value": "本地 VPN 控制器" },
     { "name": "EntryAbility_label", "value": "栖云盾" },

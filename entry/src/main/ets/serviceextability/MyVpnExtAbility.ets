@@ -1,3 +1,4 @@
+import { publishHeartbeat } from '../widget/ShieldState';
 import { DEFAULT_RESOLVER, effectiveResolvers, normalizeUpstreamMode, plainResolver, upstreamModeYaml } from '../data/DnsServers';
 import { Want, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
@@ -2088,6 +2089,7 @@ export default class MyVpnExtAbility extends VpnExtensionAbility {
           return;
         }
         fileIo.renameSync(pending, this.statusFilePath);
+        publishHeartbeat(this.context.filesDir, phase);
       } catch (err) {
         this.appendDebugLog(`==/vpn_ext/status_rename_error/ ${this.errorMessage(err)}`);
       }

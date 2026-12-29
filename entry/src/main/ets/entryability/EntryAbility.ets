@@ -1,3 +1,5 @@
+import { rpc } from '@kit.IPCKit';
+import { handleShieldCall } from '../widget/ShieldControl';
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -34,6 +36,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    this.callee.on('shieldControl', (message: rpc.MessageSequence): rpc.Parcelable =>
+      handleShieldCall(this.context, message));
     this.receiveContinuation(want, launchParam);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
@@ -79,6 +83,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    try { this.callee.off('shieldControl'); } catch (_) {}
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
   }
 

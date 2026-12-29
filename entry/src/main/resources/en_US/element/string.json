@@ -1,5 +1,14 @@
 {
   "string": [
+    {"name": "widget_name", "value": "Shield"},
+    {"name": "widget_description", "value": "Tap anywhere on the widget to start or stop VPN filtering."},
+    {"name": "widget_setup", "value": "Set up in app"},
+    {"name": "widget_proxy", "value": "Use VPN mode"},
+    {"name": "widget_active", "value": "Protected"},
+    {"name": "widget_starting", "value": "Starting"},
+    {"name": "widget_stopping", "value": "Stopping"},
+    {"name": "widget_error", "value": "Failed"},
+    {"name": "widget_check", "value": "Unknown"},
     { "name": "module_desc", "value": "Local VPN traffic capture demo" },
     { "name": "EntryAbility_desc", "value": "Local VPN controller" },
     { "name": "EntryAbility_label", "value": "Home Cloud Shield" },

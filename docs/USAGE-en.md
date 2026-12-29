@@ -2,6 +2,14 @@
 
 [Back to the README](../README-en.md) · [简体中文](./USAGE.md)
 
+## Control protection from the home screen
+
+Complete setup in the app and select **VPN Mode** on Home. Touch and hold the app icon, open the widget picker and add the 1×2 or 2×2 widget.
+
+Tap anywhere on the widget, including its title, power button or counters, to start or stop filtering with your saved engine and rules. The widget is slate blue when stopped and turns bright blue with a green dot when protection is active. The 2×2 widget also shows blocked and allowed request counts. Background updates can take a moment.
+
+Follow any system prompts for VPN authorization. If authorization fails, start filtering once in the app. Use the app to control DNS Proxy mode.
+
 ## Use another VPN
 
 On Home, stop filtering, select **DNS Proxy**, and start the DNS server. In your VPN or proxy app, set the upstream DNS server to the TCP address shown on Home, for example `tcp://127.0.0.1:5354`.

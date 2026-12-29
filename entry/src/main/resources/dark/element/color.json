@@ -1,5 +1,10 @@
 {
   "color": [
+    {"name": "widget_bg", "value": "#101927"},
+    {"name": "widget_mid", "value": "#18273C"},
+    {"name": "widget_on_bg", "value": "#102F59"},
+    {"name": "widget_on_mid", "value": "#15548F"},
+    {"name": "widget_on_end", "value": "#113F70"},
     {
       "name": "start_window_background",
       "value": "#000000"

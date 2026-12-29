@@ -24,6 +24,7 @@ export interface LogBatch {
   chunk: string;
   inode: bigint;
   next: LogCursor;
+  hasMore: boolean;
 }
 
 export function logCutoff(days: number): number {
@@ -204,15 +205,19 @@ export async function maintainLogFiles(paths: string[], days: number, maxMb: num
 }
 
 export class LogReader {
+  // The current batch must be committed before it can be counted as consumed.
+  hasBacklog: boolean = false;
   private readonly decoder = new util.TextDecoder('utf-8');
   private cursors: Map<bigint, LogCursor> = new Map();
 
   reset(): void {
     this.cursors.clear();
+    this.hasBacklog = false;
   }
 
   advance(batch: LogBatch): void {
     this.cursors.set(batch.inode, batch.next);
+    this.hasBacklog = batch.hasMore;
   }
 
   read(path: string, watermark: number): LogBatch | undefined {
@@ -247,14 +252,14 @@ export class LogReader {
         if (last < 0) {
           if (got === READ_BYTES) {
             // An oversized or corrupt row cannot trap the reader at this offset.
-            batch = { chunk: '', inode: stat.ino,
+            batch = { chunk: '', inode: stat.ino, hasMore: true,
               next: { offset: offset + got, skipping: true, watermark: startWatermark } };
           }
           continue;
         }
         const start = offset > 0 && cursor?.skipping === true ? raw.indexOf(10) + 1 : 0;
         const chunk = start <= last ? this.decoder.decodeToString(raw.subarray(start, last)) : '';
-        batch = { chunk: chunk, inode: stat.ino,
+        batch = { chunk: chunk, inode: stat.ino, hasMore: name !== path || offset + got < stat.size,
           next: { offset: offset + last + 1, skipping: false, watermark: startWatermark } };
       } catch (_) {
       } finally {
@@ -268,6 +273,7 @@ export class LogReader {
         this.cursors.delete(inode);
       }
     }
+    this.hasBacklog = batch !== undefined;
     return batch;
   }
 }

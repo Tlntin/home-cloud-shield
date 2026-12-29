@@ -1,5 +1,16 @@
 {
   "color": [
+    {"name": "widget_bg", "value": "#1A2332"},
+    {"name": "widget_mid", "value": "#203047"},
+    {"name": "widget_on_bg", "value": "#123B72"},
+    {"name": "widget_on_mid", "value": "#176BB8"},
+    {"name": "widget_on_end", "value": "#14528F"},
+    {"name": "widget_ink", "value": "#F3F7FF"},
+    {"name": "widget_muted", "value": "#B2C2D9"},
+    {"name": "widget_blue", "value": "#92CEFF"},
+    {"name": "widget_green", "value": "#67F4C2"},
+    {"name": "widget_red", "value": "#FF939B"},
+    {"name": "widget_line", "value": "#30D9EBFF"},
     {
       "name": "start_window_background",
       "value": "#FFFFFF"

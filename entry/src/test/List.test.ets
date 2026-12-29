@@ -5,6 +5,7 @@ import dnsRewritesTest from './DnsRewrites.test';
 import dnsServersTest from './DnsServers.test';
 import vpnLaunchStateTest from './VpnLaunchState.test';
 import vpnHealthTest from './VpnHealth.test';
+import shieldWidgetTest from './ShieldWidget.test';
 
 export default function testsuite() {
   localUnitTest();
@@ -14,4 +15,5 @@ export default function testsuite() {
   dnsServersTest();
   vpnLaunchStateTest();
   vpnHealthTest();
+  shieldWidgetTest();
 }
